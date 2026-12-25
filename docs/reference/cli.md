@@ -4,7 +4,8 @@
 > added as a documented extension across the v1.1.0–v1.4.0 net band arc
 > ([ADR 0012](../adr/0012-net-band-supervisor-emulated-conn-table.md)). Source of truth is
 > `src/main.cyr` (parsing + `usage`) and the `MirshiPtrace` exit-code constants in
-> `src/intercept.cyr`; pinned by `scripts/it/cli.sh`. Changing a flag, the synopsis, or an exit
+> `src/intercept.cyr`; pinned by `scripts/it/cli.sh`, and the causes that v1.14.0 added to `125` and `126` by
+> `epoll_wait.sh` and `supervisor_hardening.sh`. Changing a flag, the synopsis, or an exit
 > code is a deliberate contract change — update the code, this doc, and the pin.
 
 ## Synopsis
@@ -59,8 +60,8 @@ which `chdir#112` changes.
   - `mirshi: ENOSYS agnos#<n> -> -1` (an out-of-surface syscall degraded to the agnos
     error sentinel; see [the syscall matrix](syscall-coverage.md)).
   - fail-closed aborts: `--root open failed …`, `--net-allow policy malformed — refusing to
-    run` (exits `usage`), `seccomp bound failed to install …`, `execve failed`, `fork
-    failed`, `waitpid failed`.
+    run` (exits `usage`), `seccomp bound failed to install …`, `the child cannot be traced —
+    refusing to run it`, `execve failed`, `fork failed`, `waitpid failed`, `signalfd failed`.
 
 ## Exit codes
 
@@ -71,8 +72,8 @@ mirshi propagates the child's fate; its own failures use a high reserved band.
 | `0`–`255` | the agnos child's own exit code (`exit#0`), propagated verbatim (e.g. `42`). |
 | `128 + N` | the child was terminated by signal `N`. |
 | `2` | **usage** — bad invocation (no `<agnos-elf>`, or `--root` without a `<dir>`). |
-| `125` | `WAIT_FAILED` — mirshi's `waitpid` failed irrecoverably. |
-| `126` | `BOUND_FAILED` — the seccomp filter or `--root` rootfd could not be set up; the child was **aborted fail-closed**, never run unbounded/unconfined. |
+| `125` | `WAIT_FAILED` — mirshi's `waitpid` failed irrecoverably, or it could not have the signalfd that tells it of a stopped child while it sleeps (v1.14.0; for example, no file descriptor is left). |
+| `126` | `BOUND_FAILED` — the seccomp filter or `--root` rootfd could not be set up, or the child could not be traced or could not clear its signal mask (v1.14.0); the child was **aborted fail-closed**, never run unbounded/unconfined/untraced. |
 | `127` | `EXECVE_FAILED` — `execve(<agnos-elf>)` failed (missing / non-ELF / wrong-arch), or the child exited before tracing could begin (bad ELF). |
 | `1` | `fork` failed. |
 

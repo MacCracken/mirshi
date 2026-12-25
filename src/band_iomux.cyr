@@ -119,21 +119,22 @@ fn _timerfd_close(pid, regs): i64 {
     return _net_emu(pid, regs, 0);
 }
 
-# --- v1.7.0 epoll band (#19/#20; epoll_wait#21 lands in BITE 5). SUPERVISOR-EMULATED: a server's epoll
-#     watches SOCKETS (supervisor-held host fds), signalfds (a pending mask), and timerfds (a deadline) —
-#     none are real child fds, so a real in-child epoll fd could not see them. Each epoll instance is a
-#     per-child slot holding up to 8 watched RAW agnos ids; epoll_wait#21 resolves them fresh at wait
-#     time (the stale-slot-reuse guard). Per-child C_EPOLL_TBL, lazy-alloc-once. ---
+# --- v1.7.0 epoll band (#19/#20/#21). SUPERVISOR-EMULATED: a server's epoll watches SOCKETS
+#     (supervisor-held host fds), signalfds (a pending mask), and timerfds (a deadline) — none are real
+#     child fds, so a real in-child epoll fd could not see them. Each epoll instance is a per-child slot
+#     holding up to EPOLL_WATCH_MAX targets (src/children.cyr _ep_list_*), resolved at wait time.
+#     Per-child C_EPOLL_TBL, lazy-alloc-once. 1.14.0: the agnos 1.57.17 form — op 3 SET with an interest,
+#     EP_TCP | id targets, EPOLLOUT / EPOLLRDHUP / EPOLLERR / EPOLLHUP, and the timed wait (ADR 0021). ---
 
-# The caller's per-child epoll slot table (lazy-alloc-once). Each 72 B slot is {in_use@0 (-1 = FREE);
-# 8 x watched_id@8..64 (-1 = empty)} — the 8 entries are the frozen "8-watch list".
+# The caller's per-child epoll slot table (lazy-alloc-once): EPOLL_SLOTS slots, each {count@0 (-1 = FREE);
+# the entries}.
 fn _epoll_tbl(): i64 {
     var t = load64(_cur_rec + C_EPOLL_TBL);
     if (t == 0) {
         t = alloc(EPOLL_SLOTS * EPOLL_SLOT_SIZE);
         var i = 0;
         while (i < EPOLL_SLOTS) {
-            store64(t + i * EPOLL_SLOT_SIZE + 0, 0 - 1);       # in_use = -1 -> FREE
+            store64(t + i * EPOLL_SLOT_SIZE + 0, 0 - 1);       # count = -1 -> FREE
             i = i + 1;
         }
         store64(_cur_rec + C_EPOLL_TBL, t);
@@ -141,7 +142,17 @@ fn _epoll_tbl(): i64 {
     return t;
 }
 
-# epoll_create#19 (no args) -> EPOLL_BASE+slot / -1. First FREE slot; mark in use; empty all 8 watches.
+# The open instance `epfd` names, or 0.
+fn _epoll_inst(epfd): i64 {
+    if (epfd < EPOLL_BASE) { return 0; }
+    var slot = epfd - EPOLL_BASE;
+    if (slot >= EPOLL_SLOTS) { return 0; }
+    var b = _epoll_tbl() + slot * EPOLL_SLOT_SIZE;
+    if (load64(b + 0) == (0 - 1)) { return 0; }
+    return b;
+}
+
+# epoll_create#19 (no args) -> EPOLL_BASE+slot / -1. First FREE slot, with no watches.
 fn _do_epoll_create(pid, regs): i64 {
     var tbl = _epoll_tbl();
     var i = 0;
@@ -151,48 +162,48 @@ fn _do_epoll_create(pid, regs): i64 {
         else { i = i + 1; }
     }
     if (slot < 0) { return _net_emu(pid, regs, 0 - 1); }               # instance table full
-    var b = tbl + slot * EPOLL_SLOT_SIZE;
-    store64(b + 0, 1);                                                 # in use
-    var j = 0;
-    while (j < 8) { store64(b + 8 + j * 8, 0 - 1); j = j + 1; }        # empty all 8 watch entries
+    store64(tbl + slot * EPOLL_SLOT_SIZE + 0, 0);                      # in use, no watches
     return _net_emu(pid, regs, EPOLL_BASE + slot);
 }
 
-# epoll_ctl#20(epfd, op, fd) -> 0 / -1. op 1 = ADD the watched id to the first empty entry (dedup; all 8
-# used -> -1); op 2 = CLEAR (wipe all 8 entries; the fd arg is IGNORED — the frozen "2=clear" has no
-# per-fd DEL). Stores the RAW agnos id verbatim (socket / signalfd / timerfd); epoll_wait#21 resolves it
-# fresh at wait time. Unknown op / bad epfd / closed epoll -> -1.
+# 1 when op 3 may watch `target`: an OPEN signalfd or timerfd of the caller, or EP_TCP | a conn or listener it
+# owns. Everything else is refused, as on agnos 1.57.17 to 1.57.19: a pipe end, a file and the console, whose
+# reads block, and the kernel's own channel endpoints, which mirshi has none of.
+fn _ep_set_ok(target): i64 {
+    var id = _ep_tcp_id(target);
+    if (id >= 0) {
+        if (_net_fd_pollable(id) < 0) { return 0; }                    # without --net there is none
+        return 1;
+    }
+    var k = _emu_classify(target);
+    if (k == KIND_SIGFD) { return _fdk_emu_open(target, k); }
+    if (k == KIND_TIMERFD) { return _fdk_emu_open(target, k); }
+    return 0;
+}
+
+# epoll_ctl#20(epfd, op, target[, events = a4 under op 3]) -> 0 / -1.
+#   op 1 = watch `target` for input (_ep_add_ok says what may be named; an unreadable kind is just never ready);
+#   op 2 = forget EVERY watch of the instance (`target` is ignored: this is not Linux's DEL);
+#   op 3 = SET (agnos 1.57.17): `events` becomes the target's whole interest, 0 deletes it. A delete does not
+#          look at the target — what it named may be gone;
+#   any other op is 0, as the kernel falls through (1.12.3).
+# A bad or closed epfd is -1.
 fn _do_epoll_ctl(pid, regs): i64 {
-    var epfd = decode_arg(regs, 0);
+    var b = _epoll_inst(decode_arg(regs, 0));
+    if (b == 0) { return _net_emu(pid, regs, 0 - 1); }
     var op = decode_arg(regs, 1);
-    var fd = decode_arg(regs, 2);
-    if (epfd < EPOLL_BASE) { return _net_emu(pid, regs, 0 - 1); }
-    var slot = epfd - EPOLL_BASE;
-    if (slot >= EPOLL_SLOTS) { return _net_emu(pid, regs, 0 - 1); }
-    var b = _epoll_tbl() + slot * EPOLL_SLOT_SIZE;
-    if (load64(b + 0) == (0 - 1)) { return _net_emu(pid, regs, 0 - 1); }   # not an open epoll instance
-    if (op == 2) {                                                     # CLEAR -> wipe all watches
-        var c = 0;
-        while (c < 8) { store64(b + 8 + c * 8, 0 - 1); c = c + 1; }
-        return _net_emu(pid, regs, 0);
+    var target = decode_arg(regs, 2);
+    if (op == 1) {
+        if (_ep_add_ok(target) == 0) { return _net_emu(pid, regs, 0 - 1); }
+        return _net_emu(pid, regs, _ep_list_add(b, target));
     }
-    if (op == 1) {                                                    # ADD (dedup, first-empty, 8-cap)
-        if (fd < 0) { return _net_emu(pid, regs, 0 - 1); }            # a negative id is invalid (and -1
-        # is the empty-entry sentinel)
-        var empty = 0 - 1;
-        var k = 0;
-        while (k < 8) {
-            var w = load64(b + 8 + k * 8);
-            if (w == fd) { return _net_emu(pid, regs, 0); }           # already watched -> dedup (0)
-            if (w == (0 - 1)) { if (empty < 0) { empty = k; } }       # remember the first empty entry
-            k = k + 1;
-        }
-        if (empty < 0) { return _net_emu(pid, regs, 0 - 1); }         # all 8 used -> -1
-        store64(b + 8 + empty * 8, fd);
-        return _net_emu(pid, regs, 0);
+    if (op == 2) { store64(b + 0, 0); }
+    if (op == 3) {
+        var events = decode_arg(regs, 3);                              # agnos a4 = r10
+        if (events != 0) { if (_ep_set_ok(target) == 0) { return _net_emu(pid, regs, 0 - 1); } }
+        return _net_emu(pid, regs, _ep_list_set(b, target, events));
     }
-    if (op == 3) { return _net_emu(pid, regs, 0 - 1); }              # SET (agnos 1.57.17): not yet (roadmap 1.14)
-    return _net_emu(pid, regs, 0);                                    # 1.12.3: any other op is 0, as the kernel falls through
+    return _net_emu(pid, regs, 0);
 }
 
 # close#6 on an emulated epoll -> free the slot (returns 0). A real close(3) would EBADF.
@@ -201,15 +212,15 @@ fn _epoll_close(pid, regs): i64 {
     var slot = fd - EPOLL_BASE;
     if (slot < 0) { return _net_emu(pid, regs, 0 - 1); }
     if (slot >= EPOLL_SLOTS) { return _net_emu(pid, regs, 0 - 1); }
-    store64(_epoll_tbl() + slot * EPOLL_SLOT_SIZE + 0, 0 - 1);        # in_use = -1 -> FREE
+    store64(_epoll_tbl() + slot * EPOLL_SLOT_SIZE + 0, 0 - 1);        # count = -1 -> FREE
     return _net_emu(pid, regs, 0);
 }
 
-# Supervisor scratch for epoll_wait: 8 pollfd (@0, 8x8) + 8 events (@64, 8x12) + a timespec (@160, 16).
-# Lazy-alloc-once (single call in flight; never a per-call alloc).
+# Supervisor scratch for epoll_wait: NET_SLOTS pollfds (@0, 8 B each) + a timespec (@64) + EPOLL_WATCH_MAX event
+# records (@80, 12 B each). Lazy-alloc-once (single call in flight; never a per-call alloc).
 var _epoll_scr = 0;
 fn _epoll_scratch(): i64 {
-    if (_epoll_scr == 0) { _epoll_scr = alloc(256); }
+    if (_epoll_scr == 0) { _epoll_scr = alloc(80 + EPOLL_WATCH_MAX * EP_REC_SIZE); }
     return _epoll_scr;
 }
 
@@ -226,116 +237,168 @@ fn _sigfd_ready(id): i64 {
     if ((load64(_cur_rec + C_PENDING_SIG) & watched) != 0) { return 1; }
     return 0;
 }
-fn _timerfd_ready(id, now): i64 {
+# The time (ms, _mono_ms) at which `id` expires, or -1 when it is no timerfd of the caller, not open or not armed.
+fn _timerfd_deadline(id): i64 {
     var slot = id - TIMERFD_BASE;
-    if (slot < 0) { return 0; }
-    if (slot >= TIMERFD_SLOTS) { return 0; }
+    if (slot < 0) { return 0 - 1; }
+    if (slot >= TIMERFD_SLOTS) { return 0 - 1; }
     var tbl = _timerfd_tbl();
-    if (load64(tbl + slot * TIMERFD_SLOT_SIZE + 0) == (0 - 1)) { return 0; }  # not open
-    if (load64(tbl + slot * TIMERFD_SLOT_SIZE + 24) == 0) { return 0; }        # disarmed
-    if (now >= load64(tbl + slot * TIMERFD_SLOT_SIZE + 8)) { return 1; }
+    if (load64(tbl + slot * TIMERFD_SLOT_SIZE + 0) == (0 - 1)) { return 0 - 1; }  # not open
+    if (load64(tbl + slot * TIMERFD_SLOT_SIZE + 24) == 0) { return 0 - 1; }        # disarmed
+    return load64(tbl + slot * TIMERFD_SLOT_SIZE + 8);
+}
+fn _timerfd_ready(id, now): i64 {
+    var dl = _timerfd_deadline(id);
+    if (dl < 0) { return 0; }
+    if (now >= dl) { return 1; }
     return 0;
 }
 
-# epoll_wait#21(epfd, events_ptr, max) -> nready (>=0) / -1. A HETEROGENEOUS BOUNDED-YIELD readiness pass
-# (the pause#14 model, NEVER a park — a readiness event has no wait4 wake source, so parking would wedge
-# the single-threaded supervisor). Per watched id: signalfd -> mask test; timerfd -> deadline test; socket
-# -> ppoll the supervisor-held host fd; nested-epoll / reserved-pipe / real child fd -> skipped (a real
-# child fd isn't supervisor-observable). Writes packed 12 B events {u32 mask=EPOLLIN@0; u64 data=raw id@4}.
-# 0 = nothing ready (valid; the caller re-polls, yielding). Socket resolution is BEST-EFFORT: strip bit30
-# -> conn_id (the guest's tagged-fd low bits); correct for sequential server flows, but the guest/mirshi
-# slot map can diverge under connect-failure churn (a coordinated agnos+shim fix lands later; ADR 0015).
-fn _do_epoll_wait(pid, regs): i64 {
-    var epfd = decode_arg(regs, 0);
-    var events_ptr = decode_arg(regs, 1);
-    var max = decode_arg(regs, 2);
-    # 1.12.3, the kernel's checks: max < 0 is -1; bits above 32 are reserved except EPW_TIMED (bit 32), whose
-    # wait needs room for one record; a NULL events pointer with room for any is -1. (The timed wait's
-    # timeout itself is not honoured yet — roadmap 1.14.)
-    if (max < 0) { return _net_emu(pid, regs, 0 - 1); }
-    if ((max >> 32) != 0) {
-        if ((max >> 32) != 1) { return _net_emu(pid, regs, 0 - 1); }
-        max = max & 0xFFFFFFFF;
-        if (max == 0) { return _net_emu(pid, regs, 0 - 1); }
-    }
-    if (events_ptr == 0) { if (max > 0) { return _net_emu(pid, regs, 0 - 1); } }
-    if (epfd < EPOLL_BASE) { return _net_emu(pid, regs, 0 - 1); }
-    var eslot = epfd - EPOLL_BASE;
-    if (eslot >= EPOLL_SLOTS) { return _net_emu(pid, regs, 0 - 1); }
-    var eb = _epoll_tbl() + eslot * EPOLL_SLOT_SIZE;
-    if (load64(eb + 0) == (0 - 1)) { return _net_emu(pid, regs, 0 - 1); }     # not an open epoll
+# The state of a watched signalfd / timerfd: EPOLLIN or 0. 0 for every other target (a socket's comes from poll).
+fn _ep_event_ready(target, now): i64 {
+    var kind = _emu_classify(target);
+    if (kind == KIND_SIGFD) { if (_sigfd_ready(target) == 1) { return EPOLLIN; } }
+    if (kind == KIND_TIMERFD) { if (_timerfd_ready(target, now) == 1) { return EPOLLIN; } }
+    return 0;
+}
+
+# The host fd a watch polls, or -1 for one that is no live TCP socket of the caller.
+fn _ep_poll_fd(target): i64 {
+    var id = _ep_tcp_id(target);
+    if (id < 0) { return 0 - 1; }
+    return _net_fd_pollable(id);
+}
+
+# Append watch `k` of instance `b` to the pollfd array `set` as entry `n` when it is a live TCP socket of the caller.
+# Returns the new number of entries.
+fn _ep_pollfd(set, n, b, k): i64 {
+    var hf = _ep_poll_fd(_ep_target(b, k));
+    if (hf < 0) { return n; }
+    # Ask poll for the interest only: a bit it reports unasked-for would end an idle without a record.
+    store32(set + n * 8 + 0, hf);
+    store16(set + n * 8 + 4, _ep_ev(b, k) & (EPOLLIN | EPOLLOUT | EPOLLRDHUP));
+    store16(set + n * 8 + 6, 0);
+    return n + 1;
+}
+
+# One pass over instance `b`: idle up to `idle_ns` unless something is ready already, then write a record for each
+# ready watch — at most `max` — into the scratch at +80, and return how many. Each socket target has at most one
+# entry (op 1 cannot name one and op 3 replaces), so NET_SLOTS pollfds always suffice.
+fn _ep_scan(b, max, idle_ns): i64 {
     var scr = _epoll_scratch();
-    var pfds = scr + 0;
-    var ev = scr + 64;
-    var ts = scr + 160;
+    var ts = scr + 64;
+    var evs = scr + 80;
+    var cnt = _ep_count(b);
     var now = _mono_ms();
-    # pass A: build the socket pollfd array + note whether any signalfd/timerfd is ALREADY ready.
     var npfd = 0;
-    var anyready = 0;
+    var any = 0;
     var k = 0;
-    while (k < 8) {
-        var w = load64(eb + 8 + k * 8);
-        if (w != (0 - 1)) {
-            var kind = _emu_classify(w);
-            if (kind == KIND_SIGFD) { if (_sigfd_ready(w) == 1) { anyready = 1; } }
-            if (kind == KIND_TIMERFD) { if (_timerfd_ready(w, now) == 1) { anyready = 1; } }
-            if (kind == KIND_SOCK) {
-                var hf = _net_fd_pollable(w & 7);
-                if (hf >= 0) {
-                    store32(pfds + npfd * 8 + 0, hf);       # pollfd.fd
-                    store16(pfds + npfd * 8 + 4, POLLIN);   # pollfd.events
-                    store16(pfds + npfd * 8 + 6, 0);        # pollfd.revents
-                    npfd = npfd + 1;
-                }
+    while (k < cnt) {
+        if (_ep_report(_ep_event_ready(_ep_target(b, k), now), _ep_ev(b, k)) != 0) { any = 1; }
+        npfd = _ep_pollfd(scr, npfd, b, k);
+        k = k + 1;
+    }
+    # The idle (an untimed call's; a timed one asks for none) is in line and stops the other children, so it is short.
+    if (any == 1) { idle_ns = 0; }
+    store64(ts + 0, 0);
+    store64(ts + 8, idle_ns);
+    if (npfd > 0) { syscall(SYS_PPOLL, scr, npfd, ts, 0, 0); }
+    elif (idle_ns > 0) { syscall(SYS_NANOSLEEP, ts, 0); }
+    # Time has passed: ask the event fds again. The pollfds are in list order.
+    now = _mono_ms();
+    var n = 0;
+    var p = 0;
+    k = 0;
+    while (k < cnt) {
+        var t = _ep_target(b, k);
+        var ready = _ep_event_ready(t, now);
+        if (_ep_poll_fd(t) >= 0) {
+            ready = _ep_sock_ready(load16(scr + p * 8 + 6));
+            p = p + 1;
+        }
+        var mask = _ep_report(ready, _ep_ev(b, k));
+        if (mask != 0) {
+            if (n < max) {
+                store32(evs + n * EP_REC_SIZE + 0, mask);
+                store64(evs + n * EP_REC_SIZE + 4, t);                 # the target as it was given
+                n = n + 1;
             }
         }
         k = k + 1;
     }
-    # bounded wait: ppoll the sockets (timeout 0 if something's already ready, else 1 quantum); no sockets
-    # and nothing ready -> one bounded nanosleep. NEVER unbounded (would wedge the single-threaded loop).
-    if (npfd > 0) {
-        store64(ts + 0, 0);
-        if (anyready == 1) { store64(ts + 8, 0); } else { store64(ts + 8, EPOLL_YIELD_NS); }
-        syscall(SYS_PPOLL, pfds, npfd, ts, 0, 0);
-    } else {
-        if (anyready == 0) {
-            store64(ts + 0, 0);
-            store64(ts + 8, EPOLL_YIELD_NS);
-            syscall(SYS_NANOSLEEP, ts, 0);
+    return n;
+}
+
+# 1 when the child may write the `len` bytes at `ptr` (its own bytes are read and written back), else 0. The
+# kernel refuses a bad events buffer before it waits, not when the first record is due — NULL even for no bytes.
+fn _ep_buf_ok(pid, ptr, len): i64 {
+    if (ptr == 0) { return 0; }
+    var buf = _epoll_scratch() + 80;
+    if (pvm_read(pid, ptr, buf, len) != len) { return 0; }
+    if (pvm_write(pid, ptr, buf, len) != len) { return 0; }
+    return 1;
+}
+
+# The time (µs) at which watch `k` of instance `b` becomes ready by itself: an armed timerfd's, when its expiry is
+# something the watch reports. Negative for every other one.
+fn _ep_timer_us(b, k): i64 {
+    if (_ep_report(EPOLLIN, _ep_ev(b, k)) == 0) { return 0 - 1; }
+    return _timerfd_deadline(_ep_target(b, k)) * 1000;
+}
+
+# Make the child issue the same syscall again: this one is skipped, and the child resumes on its `syscall`
+# instruction (2 bytes, as `int 0x80` is) with the number back in rax. Everything else is as it left it; rcx and
+# r11, which the instruction writes, are its own to lose.
+fn _ep_again(pid, regs): i64 {
+    store64(regs + REG_RIP, load64(regs + REG_RIP) - 2);
+    store64(regs + REG_RAX, load64(regs + REG_ORIG_RAX));
+    store64(regs + REG_ORIG_RAX, 0 - 1);
+    pt(PTRACE_SETREGS, pid, 0, regs);
+    return STRAT_EMULATE_DONE;
+}
+
+# When the loop must look at the held processes again (µs, _mono_us): 0 = at once, -1 = no process is held. A wait
+# that begins and a signal (kill#16) set it to 0; the loop (intercept.cyr _epw_pass / _next_stop) does the rest.
+var _epw_due = 0 - 1;
+
+# epoll_wait#21(epfd, events, max[, timeout_ms = a4 under EPW_TIMED]) -> n records / 0 / -4 / -1. Each record is
+# {u32 mask@0; u64 target@4}, 12 B.
+#   Without EPW_TIMED (bit 32 of max) the call is one pass, and one that finds nothing idles EPOLL_YIELD_NS first
+#   (the pause#14 rule: a program polling in a loop yields the CPU).
+#   With it (1.14.0): timeout 0 is one pass that never idles; > 0 waits that many ms at most, never less; < 0 has no
+#   limit. A signal posted during the wait that is neither blocked nor SIGCONT ends it with -4. A call that has to
+#   wait is STRAT_HELD: the child stays at this stop with its registers as they are, C_EPW_DL holds its deadline, and
+#   the loop calls this function for it again until there is an answer. The supervisor idles nowhere in here for it.
+fn _do_epoll_wait(pid, regs): i64 {
+    var events_ptr = decode_arg(regs, 1);
+    var max_arg = decode_arg(regs, 2);
+    var max = _epw_max(max_arg);
+    if (max < 0) { return _net_emu(pid, regs, 0 - 1); }
+    var b = _epoll_inst(decode_arg(regs, 0));
+    if (b == 0) { return _net_emu(pid, regs, 0 - 1); }
+    var timed = max_arg >> 32;
+    var dl = load64(_cur_rec + C_EPW_DL);
+    if (dl == 0) {                                                     # a new call, not another look at a held one
+        if (_ep_buf_ok(pid, events_ptr, max * EP_REC_SIZE) == 0) { return _net_emu(pid, regs, 0 - 1); }
+        if (timed == 1) {
+            dl = _epw_deadline(_mono_us(), decode_arg(regs, 3));
+            store64(_cur_rec + C_EPW_DL, dl);
+            store64(_cur_rec + C_EPW_SIG, 0);                          # only signals posted from here on end it
         }
     }
-    # pass B: emit ready events (fresh `now` — time passed during the wait). A socket's readiness comes
-    # from its pollfd revents; pcur walks the sockets in the SAME order pass A added them.
-    var now2 = _mono_ms();
-    var n = 0;
-    var pcur = 0;
-    var j = 0;
-    while (j < 8) {
-        var w2 = load64(eb + 8 + j * 8);
-        if (w2 != (0 - 1)) {
-            var kind2 = _emu_classify(w2);
-            var ready = 0;
-            if (kind2 == KIND_SIGFD) { if (_sigfd_ready(w2) == 1) { ready = 1; } }
-            if (kind2 == KIND_TIMERFD) { if (_timerfd_ready(w2, now2) == 1) { ready = 1; } }
-            if (kind2 == KIND_SOCK) {
-                var hf2 = _net_fd_pollable(w2 & 7);
-                if (hf2 >= 0) {
-                    if ((load16(pfds + pcur * 8 + 6) & (POLLIN | POLLERR | POLLHUP)) != 0) { ready = 1; }
-                    pcur = pcur + 1;
-                }
-            }
-            if (ready == 1) {
-                if (n < max) {
-                    store32(ev + n * 12 + 0, EPOLLIN);
-                    store64(ev + n * 12 + 4, w2);           # data = the RAW agnos watched id
-                    n = n + 1;
-                }
-            }
-        }
-        j = j + 1;
-    }
+    var idle = 0;
+    if (timed == 0) { idle = EPOLL_YIELD_NS; }
+    var n = _ep_scan(b, max, idle);
     if (n > 0) {
-        if (pvm_write(pid, events_ptr, ev, n * 12) != (n * 12)) { return _net_emu(pid, regs, 0 - 1); }
+        var len = n * EP_REC_SIZE;
+        if (pvm_write(pid, events_ptr, _epoll_scratch() + 80, len) != len) { n = 0 - 1; }
+    } elif (dl != 0) {
+        n = _epw_verdict(load64(_cur_rec + C_EPW_SIG), load64(_cur_rec + C_SIG_BLOCKED), dl, _mono_us());
+        if (n == 1) {
+            _epw_due = 0;                                              # so the loop's next look collects its watches
+            return STRAT_HELD;
+        }
     }
+    store64(_cur_rec + C_EPW_DL, 0);
     return _net_emu(pid, regs, n);
 }

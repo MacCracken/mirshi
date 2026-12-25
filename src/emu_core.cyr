@@ -20,11 +20,10 @@
 # src/decode.cyr (REG_*/decode_*), the MirshiPtrace enum + pt() + _emit/_emit_int,
 # and src/translate.cyr (STRAT_*/the pure helpers).
 
-# Linux x86_64 syscall numbers the stdlib peer enum does NOT carry (chrono.cyr
-# uses these raw); mirshi defines them here for the supervisor-emulated timers.
+# Linux x86_64 syscall numbers the stdlib peer enum does NOT carry; mirshi defines them here for the
+# supervisor-emulated timers. (SYS_CLOCK_GETTIME left this list in 1.14.0: the stdlib has it.)
 enum MirshiXlatNr {
     SYS_TIME = 201;
-    SYS_CLOCK_GETTIME = 228;
     SLEEP_MS_CAP = 3600000;     # mirror agnos's 1 h sleep cap
     SYS_SCHED_GETAFFINITY = 204;# v1.8.0 sysinfo#35: the mirshi process's usable CPU mask -> cpu count
     TIOCGWINSZ = 0x5413;        # ioctl: get the terminal window size (struct winsize: ws_row@0, ws_col@2)
@@ -51,10 +50,9 @@ enum MirshiConfine {
     HOST_DUP3 = 292;            # Linux dup3(2)  — pin rootfd at ROOTFD (flags=0, survives execve)
     SYS_PIDFD_GETFD = 438;      # exec_redirect#62: dup the caller's dst_fd into the supervisor (files + pipes)
     # bite 2: the path-mutation/metadata *at peers, anchored at ROOTFD with a
-    # lexically-sanitized relative path (the *at family has no RESOLVE_* of its own).
+    # lexically-sanitized relative path (the *at family has no RESOLVE_* of its own). readlink#70's
+    # SYS_READLINKAT and rmdir's AT_REMOVEDIR are the stdlib's own names (1.14.0).
     SYS_RENAMEAT2 = 316;        # rename#31 -> renameat2(ROOTFD, oldrel, ROOTFD, newrel, 0)
-    SYS_READLINKAT = 267;       # readlink#70 (--root)     -> readlinkat(ROOTFD, rel, buf, bufsize)
-    AT_REMOVEDIR = 0x200;       # unlinkat flag for rmdir (remove a directory, not a file)
     SYS_PIPE2 = 293;            # v1.7.0 pipe#25 -> pipe2(int fds[2], flags) run IN the child
 }
 

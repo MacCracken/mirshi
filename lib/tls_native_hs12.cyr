@@ -642,18 +642,19 @@ fn _tn_build_certificate_12(ctx, out, out_max): i64 {
 fn _tn_parse_certificate_12(ctx, body, blen): i64 {
     if (blen < 3) { return TLS_ERR_BAD_HANDSHAKE; }
     var list_len = _tn_be24_r(body);
-    if (list_len == 0) { return TLS_ERR_CERT_INVALID; }
+    if (list_len == 0) { _tn_log_cert(ctx, _TN_PURPOSE_SERVER, "the peer sent none"); return TLS_ERR_CERT_INVALID; }
     var cp = 3;
     if (cp + list_len > blen) { return TLS_ERR_BAD_HANDSHAKE; }
     if (cp + 3 > blen) { return TLS_ERR_BAD_HANDSHAKE; }
     var cert_len = _tn_be24_r(body + cp);
     cp = cp + 3;
-    if (cert_len == 0) { return TLS_ERR_CERT_INVALID; }
+    if (cert_len == 0) { _tn_log_cert(ctx, _TN_PURPOSE_SERVER, "the peer sent none"); return TLS_ERR_CERT_INVALID; }
     if (cert_len > list_len - 3) { return TLS_ERR_BAD_HANDSHAKE; }
     if (cp + cert_len > blen) { return TLS_ERR_BAD_HANDSHAKE; }
     var leaf = x509_cert_alloc_into(_tn_arena(ctx));
     if (leaf == 0) { return TLS_ERR_OOM; }
-    if (x509_parse_into(body + cp, cert_len, leaf, _tn_arena(ctx)) != 1) { return TLS_ERR_CERT_INVALID; }
+    var lst = _x509_parse_st(body + cp, cert_len, leaf, _tn_arena(ctx));
+    if (lst != 1) { _tn_log_unparsed(ctx, _TN_PURPOSE_SERVER, lst); return TLS_ERR_CERT_INVALID; }
     store64(ctx + TLS_CTX_OFF_SERVER_CERT, leaf);
     var list_end = 3 + list_len;
     cp = cp + cert_len;
@@ -795,7 +796,7 @@ fn _tn_12_parse_server_kex(ctx, body, body_len): i64 {
     if (ecdsa == 1) { ok = _tn_ecdsa_verify_12(scheme, leaf, content, 64 + plen, sig, sig_len); }
     else { ok = _tn_verify_sig_scheme(scheme, leaf, content, 64 + plen, sig, sig_len); }
     if (ok < 0) { return TLS_ERR_KEY_UNSUPPORTED; }
-    if (ok != 1) { return TLS_ERR_AUTHN; }
+    if (ok != 1) { _tn_log_sig(ctx, _TN_PURPOSE_SERVER); return TLS_ERR_AUTHN; }
     # Only a signed group and point are recorded.
     var peer = _tn_alloc(ctx, point_len);
     if (peer == 0) { return TLS_ERR_OOM; }
@@ -1066,6 +1067,7 @@ fn _tn_12_srv_client_cert(ctx, fd, msg, ml): i64 {
     if (3 + list_len != blen) { return _tn_client_auth_alert(ctx, fd, TLS_ERR_BAD_HANDSHAKE, 0, 0); }
     if (list_len == 0) {
         if (load64(ctx + TLS_CTX_OFF_VERIFY) == TLS_VERIFY_FAIL_IF_NO_PEER_CERT) {
+            _tn_log_cert(ctx, _TN_PURPOSE_CLIENT, "the peer sent none");
             return _tn_client_auth_alert(ctx, fd, TLS_ERR_CERT_INVALID, 1, 0);
         }
         return TLS_OK;
@@ -1087,6 +1089,7 @@ fn _tn_12_srv_client_cv(ctx, fd, msg, ml, content, content_len): i64 {
     if (4 + sig_len != blen) { return _tn_client_auth_alert(ctx, fd, TLS_ERR_BAD_HANDSHAKE, 0, 0); }
     var vr = _tn_verify_client_sig(scheme, load64(ctx + TLS_CTX_OFF_CLIENT_CERT), content,
       content_len, body + 4, sig_len, 1);
+    if (vr == TLS_ERR_AUTHN) { _tn_log_sig(ctx, _TN_PURPOSE_CLIENT); }
     if (vr != TLS_OK) { return _tn_client_auth_alert(ctx, fd, vr, 0, 0); }
     return TLS_OK;
 }
@@ -1669,7 +1672,7 @@ fn tls_native_connect_12(ctx, sock_fd): i64 {
     tls_native_record_write_header(chrec, TLS_CT_HANDSHAKE, 0x0303, chn);
     memcpy(chrec + TLS_RECORD_HEADER_LEN, ch, chn);
     var chw = _tn_io_write_all(ctx, sock_fd, chrec, chn + TLS_RECORD_HEADER_LEN);
-    if (chw < 0) { return _tn_ctx_fail(ctx, chw); }
+    if (chw < 0) { return _tn_hs_write_fail(ctx, sock_fd, chw, _TN_WR_12); }
     var cap = TLS_RECORD_MAX_CIPHERTEXT + TLS_RECORD_HEADER_LEN;
     var inbuf = _tn_alloc(ctx, cap);
     if (inbuf == 0) { return _tn_ctx_fail(ctx, TLS_ERR_OOM); }
@@ -1757,12 +1760,12 @@ fn tls_native_connect_12(ctx, sock_fd): i64 {
     var ckrn = _tn_hs_plain_records(hm, hn, ckerec, ckcap);
     if (ckrn < 0) { return _tn_ctx_fail(ctx, ckrn); }
     var ckw = _tn_io_write_all(ctx, sock_fd, ckerec, ckrn);
-    if (ckw < 0) { return _tn_ctx_fail(ctx, ckw); }
+    if (ckw < 0) { return _tn_hs_write_fail(ctx, sock_fd, ckw, _TN_WR_12); }
     var ccs = _tn_alloc(ctx, 8);
     if (ccs == 0) { return _tn_ctx_fail(ctx, TLS_ERR_OOM); }
     var ccsn = tls_native_ccs_record_write(ccs);
     var ccw = _tn_io_write_all(ctx, sock_fd, ccs, ccsn);
-    if (ccw < 0) { return _tn_ctx_fail(ctx, ccw); }
+    if (ccw < 0) { return _tn_hs_write_fail(ctx, sock_fd, ccw, _TN_WR_12); }
     # Our CCS is out: from here our alerts are sealed under the 1.2 write keys (_tn_send_fatal_alert).
     store64(ctx + TLS_CTX_OFF_CCS_STATE, load64(ctx + TLS_CTX_OFF_CCS_STATE) | 2);
     var fin = _tn_alloc(ctx, 64);
@@ -1774,7 +1777,7 @@ fn tls_native_connect_12(ctx, sock_fd): i64 {
     var finreclen = tls_native_12_seal(ctx, TLS_CT_HANDSHAKE, fin, finn, finrec, finn + 64);
     if (finreclen < 0) { return _tn_ctx_fail(ctx, finreclen); }
     var fw = _tn_io_write_all(ctx, sock_fd, finrec, finreclen);
-    if (fw < 0) { return _tn_ctx_fail(ctx, fw); }
+    if (fw < 0) { return _tn_hs_write_fail(ctx, sock_fd, fw, _TN_WR_12); }
     var srl = _tn_read_rec(ctx, sock_fd, inbuf, cap, _TN_CCS_MUST);
     if (srl < 0) { return _tn_read_fail(ctx, srl); }
     var pa_sfin = _tn_hs_plain_alert(ctx, inbuf, srl);
@@ -1851,7 +1854,7 @@ fn _tn_12_server_hs(ctx, sock_fd, ch_msg, ch_len): i64 {
     tls_native_record_write_header(flrec, TLS_CT_HANDSHAKE, 0x0303, fl);
     memcpy(flrec + TLS_RECORD_HEADER_LEN, flight, fl);
     var flw = _tn_io_write_all(ctx, sock_fd, flrec, fl + TLS_RECORD_HEADER_LEN);
-    if (flw < 0) { return _tn_ctx_fail(ctx, flw); }
+    if (flw < 0) { return _tn_hs_write_fail(ctx, sock_fd, flw, _TN_WR_12); }
     var cap = TLS_RECORD_MAX_CIPHERTEXT + TLS_RECORD_HEADER_LEN;
     var inbuf = _tn_alloc(ctx, cap);
     if (inbuf == 0) { return _tn_ctx_fail(ctx, TLS_ERR_OOM); }
@@ -1945,7 +1948,7 @@ fn _tn_12_server_hs(ctx, sock_fd, ch_msg, ch_len): i64 {
     if (ccs == 0) { return _tn_ctx_fail(ctx, TLS_ERR_OOM); }
     var ccsn = tls_native_ccs_record_write(ccs);
     var ccw = _tn_io_write_all(ctx, sock_fd, ccs, ccsn);
-    if (ccw < 0) { return _tn_ctx_fail(ctx, ccw); }
+    if (ccw < 0) { return _tn_hs_write_fail(ctx, sock_fd, ccw, _TN_WR_FIN); }
     store64(ctx + TLS_CTX_OFF_CCS_STATE, load64(ctx + TLS_CTX_OFF_CCS_STATE) | 2);   # alerts sealed from here
     var fin = _tn_alloc(ctx, 64);
     if (fin == 0) { return _tn_ctx_fail(ctx, TLS_ERR_OOM); }
@@ -1956,7 +1959,7 @@ fn _tn_12_server_hs(ctx, sock_fd, ch_msg, ch_len): i64 {
     var finreclen = tls_native_12_seal(ctx, TLS_CT_HANDSHAKE, fin, finn, finrec, finn + 64);
     if (finreclen < 0) { return _tn_ctx_fail(ctx, finreclen); }
     var fw = _tn_io_write_all(ctx, sock_fd, finrec, finreclen);
-    if (fw < 0) { return _tn_ctx_fail(ctx, fw); }
+    if (fw < 0) { return _tn_hs_write_fail(ctx, sock_fd, fw, _TN_WR_FIN); }
     return _tn_server_connected(ctx);
 }
 
@@ -2317,7 +2320,11 @@ fn _tn_ca_load_client(): i64 {
 # connect would spin forever. The build lives in `_tn_ca_read` and `_tn_ca_parse_set`; the only
 # exits here are the two OOM rollbacks, each of which releases the claim itself.
 fn _tn_ca_load_into(st, pbuf, plen, pset, pskip, pref, ppol, purpose): i64 {
-    var s = atomic_load(st);
+    # Acquire half: every load of the state is an acquire, so once one sees 2 the loads of the
+    # bundle cells, the set and the bytes behind them that follow cannot be satisfied before it —
+    # aarch64 `ldar` (it was a plain load and a full `dmb ish` after the loop); x86 (TSO) never
+    # reorders loads, so there it is a plain load. CHANGELOG [6.7.20]
+    var s = atomic_load_acquire(st);
     while (s != 2) {
         if (s == 0) {
             if (atomic_cas(st, 0, 1) == 1) {
@@ -2344,22 +2351,14 @@ fn _tn_ca_load_into(st, pbuf, plen, pset, pskip, pref, ppol, purpose): i64 {
                 store64(pset, set);
                 store64(pskip, skipped + load64(pref));
                 store64(ppol, pol);
-                # Release half: the bytes, the set, the pointer and the length before the 2. aarch64 only
-                # — x86 (TSO) keeps store order, so a fence there is pure tax (lib/freelist.cyr).
-                #ifdef CYRIUS_ARCH_AARCH64
-                atomic_fence();
-                #endif
-                atomic_store(st, 2);
+                # Release half: the bytes, the set, the pointer and the length before the 2 — aarch64
+                # `stlr`, a plain store on x86 (TSO keeps store order). CHANGELOG [6.7.20]
+                atomic_store_release(st, 2);
                 return TLS_OK;
             }
         }
-        s = atomic_load(st);
+        s = atomic_load_acquire(st);
     }
-    # Acquire half: on aarch64 the loads of the bundle cells, the set and the bytes behind them must
-    # not be satisfied before the state load that saw 2. x86 (TSO) never reorders loads.
-    #ifdef CYRIUS_ARCH_AARCH64
-    atomic_fence();
-    #endif
     return TLS_OK;
 }
 
@@ -2699,17 +2698,16 @@ fn _tn_w_policy(fns, cc, scratch, scap, purpose, pbound): i64 {
     return 1;
 }
 
-# 1 when the store `st` holds a certificate whose DER is der[0..dlen). Walks the whole store, so
-# every context the walk returns is released by the walk itself.
+# 1 when the store `st` holds the certificate der[0..dlen), as _tn_same_cert tells one: whatever
+# signature the store's copy carries. Walks the whole store, so every context the walk returns is
+# released by the walk itself.
 fn _tn_w_in_store(fns, st, der, dlen): i64 {
     var found = 0;
     var en = load64(fns + 8);
     var c = callptr(en, st, 0);
     while (c != 0) {
         if (found == 0) {
-            if (load32(c + 16) == dlen) {
-                if (memeq(load64(c + 8), der, dlen) == 1) { found = 1; }
-            }
+            if (_tn_same_cert(load64(c + 8), load32(c + 16), der, dlen) == 1) { found = 1; }
         }
         c = callptr(en, st, c);
     }
@@ -3072,9 +3070,10 @@ fn tls_native_set_client_cert(ctx, cert, cert_len, is_der): i64 {
 
 # v6.2.8: mTLS client-auth — install the CLIENT's own private key (the signer
 # for the client CertificateVerify). `_tn_load_privkey` auto-detects PEM (0x2D)
-# vs DER and the algorithm (Ed25519 / ECDSA P-256 / P-384; RSA-PSS signing is
-# not yet wired in sigil → TLS_ERR_KEY_UNSUPPORTED). CLIENT role only. Pair with
-# `tls_native_set_client_cert`. Returns TLS_OK / negative TLS_ERR_*.
+# vs DER and the algorithm (Ed25519 / ECDSA P-256 / P-384). An RSA key is refused,
+# TLS_ERR_KEY_UNSUPPORTED: sigil ships the RSA signers, the TLS signer does not take
+# them (issues/2026-10-08-native-tls-capability-limits.md, item 1). CLIENT role only.
+# Pair with `tls_native_set_client_cert`. Returns TLS_OK / negative TLS_ERR_*.
 fn tls_native_set_client_key(ctx, key, key_len): i64 {
     if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
     if (load64(ctx + TLS_CTX_OFF_ROLE) != TLS_ROLE_CLIENT) { return TLS_ERR_PROTOCOL; }
@@ -3255,7 +3254,8 @@ fn _tn_leaf_purpose_ok(leaf, purpose): i64 {
 #     distrusts. A certificate is judged only by the list of its own digest's length — an MD2 / MD5-signed
 #     one by the deny keys (6.7.16); one signed otherwise (RSASSA-PSS, Ed25519, ...) is not judged by
 #     them.
-#   - DENY CERTS: certificates distrusted byte for byte (the Disallowed store's), [der ptr][der len].
+#   - DENY CERTS: certificates distrusted by what their issuer signed (the Disallowed store's), [der
+#     ptr][der len]: a copy of one with another valid signature is the same certificate (_tn_same_cert).
 #   - BOUNDS: a root whose root-program NotBefore distrust (CERT_NOT_BEFORE_FILETIME_PROP_ID 126) covers
 #     the purpose anchors only a leaf whose notBefore PRECEDES the date — [der ptr][der len][bound], the
 #     bound in Unix seconds rounded up, so `notBefore >= bound` is exactly "on or after the FILETIME".
@@ -3764,6 +3764,39 @@ fn _tn_pol_tbs_denied(pol, der, dlen): i64 {
     return 0;
 }
 
+# The tbsCertificate TLV of the DER certificate der[0..dlen): its offset at `ptp`, its length
+# returned — 0 when the DER does not have that shape.
+fn _tn_der_tbs(der, dlen, ptp): i64 {
+    var cp = 0;
+    var cl = 0;
+    if (_tn_der_hdr(der, dlen, 0, &cp, &cl) != 0x30) { return 0; }       # Certificate
+    var tp = 0;
+    var tl = 0;
+    if (_tn_der_hdr(der, cp + cl, cp, &tp, &tl) != 0x30) { return 0; }   # tbsCertificate
+    store64(ptp, cp);
+    return tp + tl - cp;
+}
+
+# 1 when the DER certificates a[0..alen) and b[0..blen) are the same certificate: the same bytes, or
+# the same tbsCertificate — what the issuer signed: the key, the names, the dates, the serial. A DER
+# whose shape cannot be read matches only itself, byte for byte.
+# ⛔ 6.7.22 — WHY. The two distrust compares (_tn_pol_der_denied, _tn_w_in_store) took the whole DER, the
+# signature included, and nothing covers the signature: an ECDSA one (r, s) always has a second valid
+# form (r, n - s), so a distrusted ECDSA-signed certificate had a copy that verified like the original
+# and matched no entry. Issue 2026-12-10-sigil-tls-deny-certs-compare-the-whole-certificate;
+# CHANGELOG [6.7.22]
+fn _tn_same_cert(a, alen, b, blen): i64 {
+    if (alen == blen) {
+        if (memeq(a, b, alen) == 1) { return 1; }
+    }
+    var ap = 0;
+    var bp = 0;
+    var an = _tn_der_tbs(a, alen, &ap);
+    if (an == 0) { return 0; }
+    if (_tn_der_tbs(b, blen, &bp) != an) { return 0; }
+    return memeq(a + ap, b + bp, an);
+}
+
 # Whether `pol` distrusts the DER certificate der[0..dlen): 1 when its key's MD5 is a deny key, its
 # signature hash a deny signature hash, or it is a deny cert; 2 when its key cannot be read while
 # there are deny keys, or its shape while there are deny signature hashes (it cannot be judged, so it
@@ -3786,9 +3819,7 @@ fn _tn_pol_der_denied(pol, der, dlen): i64 {
     var certs = load64(pol + 24);
     var j = 0;
     while (j < nc) {
-        if (load64(certs + j * 16 + 8) == dlen) {
-            if (memeq(load64(certs + j * 16), der, dlen) == 1) { return 1; }
-        }
+        if (_tn_same_cert(load64(certs + j * 16), load64(certs + j * 16 + 8), der, dlen) == 1) { return 1; }
         j = j + 1;
     }
     return 0;
@@ -3828,28 +3859,151 @@ fn _tn_pol_anchor_ok(pol, r, leaf): i64 {
 # allows (a step that can only fail). CHANGELOG [6.7.18]
 const _TN_CHAIN_PATH_MAX = 18;
 
+# The work one chain search may do on certificates the peer chose, all of it before the peer is
+# authenticated: _TN_CHAIN_SIG_MAX of signature work (_tn_sig_cost: every _x509_verify_link, root
+# and intermediate arms alike) and _TN_CHAIN_NC_MAX of nameConstraints work (_tn_nc_cost). The
+# search charges a step BEFORE it runs it, and a step the budget cannot pay for ends the search:
+# TLS_ERR_CERT_INVALID. Unbudgeted, the greedy walk tries every issuer-matching intermediate (16)
+# at every depth (17), each for a signature and up to depth + 2 constraint checks: ~300 signatures
+# (~8.6 s at RSA-4096 with a 128-bit exponent, the costliest key sigil parses) and ~3,000 checks of
+# up to sigil's per-check cap. A real chain is at most 4 deep, with a few candidates a depth and
+# one or two constrained CAs. The signature budget is 64 P-256 verifies (~0.25 s on the
+# development host); 2^20 units is 16 checks at sigil's X509_NC_CHECK_MAX — what one depth's 16
+# candidates can spend — ~0.11 s. Both are numbers of their own, so a later raise of sigil's
+# per-check cap does not raise the total. The issue
+# 2026-12-10-sigil-tls-path-builder-has-no-total-work-limit; CHANGELOG [6.7.19]
+const _TN_CHAIN_SIG_MAX = 64;
+const _TN_CHAIN_NC_MAX = 1048576;
+
+# What one signature check under the issuer `ca`'s key costs the search, in P-256 verifies: 1 for
+# P-256 and Ed25519, 3 for P-384, and for RSA the modulus' length squared times the exponent's,
+# n_len^2 x 8 x e_len / 2^22 rounded up (RSA-2048 e = 65537: 1, RSA-4096: 2, RSA-4096 with a
+# 128-bit e: 8). Measured on sigil 3.14.5 (x86_64, a link verify, P-256 = 1): Ed25519 0.35, P-384
+# 2.8, RSA-4096 0.5 with e = 65537 and 5.3 with a 128-bit e — an RSA verify is n_len^2 work per
+# exponent bit, and sigil takes an exponent of up to 16 bytes. Without the weight, 64 checks of
+# that key cost ~1.8 s. CHANGELOG [6.7.19]
+fn _tn_sig_cost(ca): i64 {
+    var cv = x509_cert_curve(ca);
+    if (cv == X509_CURVE_P384) { return 3; }
+    if (cv != X509_CURVE_RSA) { return 1; }
+    var k = x509_cert_rsa_pubkey(ca);
+    if (k == 0) { return 1; }
+    var nl = load64(k + 528);               # sigil's RSA block: n[512] e[16] n_len@528 e_len@536
+    var w = (nl * nl * load64(k + 536) * 8 + 4194303) / 4194304;
+    if (w < 1) { return 1; }
+    return w;
+}
+
+# The units one nameConstraints check of the CA `ca` over `cert` costs: 0 when `ca` has none, else
+# sigil's own measure of the check — the names it compares (_x509_nc_name_count) times the CA's
+# subtree weight (_x509_nc_units) — and X509_NC_CHECK_MAX for a check past that cap (sigil refuses
+# it uncompared; it is charged as the largest check). CHANGELOG [6.7.19]
+fn _tn_nc_cost(ca, cert): i64 {
+    if (x509_cert_has_name_constraints(ca) == 0) { return 0; }
+    var u = _x509_nc_units(ca);
+    if (u < 1) { u = 1; }                   # x509_parse refuses an empty extension; never divide by 0
+    var n = _x509_nc_name_count(cert);
+    if (n > X509_NC_CHECK_MAX / u) { return X509_NC_CHECK_MAX; }
+    return n * u;
+}
+
+# The units _x509_verify_link(child, ca) may spend on `ca`'s nameConstraints: the child's check, as
+# the link runs it — none for a self-issued CA child, which sigil exempts (RFC 5280 §6.1.3(b)).
+# Charged before the link, so a child whose signature fails pays for a check it never reaches.
+fn _tn_link_nc_cost(child, ca): i64 {
+    if (x509_cert_is_ca(child) == 1) {
+        if (_x509_self_issued(child) == 1) { return 0; }
+    }
+    return _tn_nc_cost(ca, child);
+}
+
+# Charge `sigs` of signature work (_tn_sig_cost) and `units` nameConstraints units to a search's
+# `spent` ([0] the signature work, [1] the units): 1 when both stay within _TN_CHAIN_SIG_MAX /
+# _TN_CHAIN_NC_MAX (they are added), else 0 (nothing is added; the search ends). CHANGELOG [6.7.19]
+fn _tn_chain_spend(spent, sigs, units): i64 {
+    var s = load64(spent) + sigs;
+    var u = load64(spent + 8) + units;
+    if (s > _TN_CHAIN_SIG_MAX) { return 0; }
+    if (u > _TN_CHAIN_NC_MAX) { return 0; }
+    store64(spent, s);
+    store64(spent + 8, u);
+    return 1;
+}
+
 # 1 when the CA `ca`'s nameConstraints (RFC 5280 §4.2.1.10; none = 1) allow every certificate of
 # `path`[0 .. n) — the leaf (`path`[0]) always, an intermediate unless it is self-issued (RFC 5280
 # §6.1.3(b): a self-issued certificate other than the last is not checked) — through sigil's
 # x509_name_constraints_check for the leaf and x509_name_constraints_check_ca for an intermediate
 # (dNSName and iPAddress subtrees permitted and excluded, directoryName permitted, the LEAF's
 # subject CN as a dNSName when it has none — a CA's CN names the CA, as OpenSSL reads it at depth 0
-# only; any other constrained form refuses a cert carrying it). CYRIUS-2026-0042, CHANGELOG [6.7.18]
-fn _tn_nc_below_ok(ca, path, n): i64 {
+# only; any other constrained form refuses a cert carrying it); 0 when they do not; -1 when the
+# search's `spent` cannot pay for a check (_tn_chain_spend). CYRIUS-2026-0042, CHANGELOG [6.7.18]
+# path[link_k] is the certificate _x509_verify_link has just checked against `ca`, and it is not
+# checked twice: the link checks a CA child as a CA and any other child as the leaf, so the two
+# are one check — except for a CA-flagged leaf, which the link checks as a CA (its commonName
+# unread; nothing at all when it is self-issued) and this checks as the leaf. CHANGELOG [6.7.19]
+fn _tn_nc_below_ok(ca, path, n, link_k, spent): i64 {
     if (x509_cert_has_name_constraints(ca) == 0) { return 1; }
     var k = 0;
     while (k < n) {
         var c = load64(path + k * 8);
         if (k == 0) {
-            if (x509_name_constraints_check(ca, c) == 0) { return 0; }
+            var linked = 0;
+            if (link_k == 0) {
+                if (x509_cert_is_ca(c) == 0) { linked = 1; }
+            }
+            if (linked == 0) {
+                if (_tn_chain_spend(spent, 0, _tn_nc_cost(ca, c)) == 0) { return 0 - 1; }
+                if (x509_name_constraints_check(ca, c) == 0) { return 0; }
+            }
         } else {
-            if (_x509_self_issued(c) == 0) {
-                if (x509_name_constraints_check_ca(ca, c) == 0) { return 0; }
+            if (k != link_k) {
+                if (_x509_self_issued(c) == 0) {
+                    if (_tn_chain_spend(spent, 0, _tn_nc_cost(ca, c)) == 0) { return 0 - 1; }
+                    if (x509_name_constraints_check_ca(ca, c) == 0) { return 0; }
+                }
             }
         }
         k = k + 1;
     }
     return 1;
+}
+
+# ── Why a peer was refused (6.7.23) ─────────────────────────────────────────────────────────────
+# One event in sigil's runtime log for each certificate, host name or handshake signature this file's
+# callers refuse: WARN for a refusal, ERROR for a failure of the machine, and nothing at all unless the
+# program called sigil_observability_enable() (sigil 3.14.9). The verdicts and the alerts are as without
+# it. A client's event names the host it was given; a server has none to name. No event holds a key,
+# a signature, a transcript or a byte of the handshake, and no mismatched MAC is reported: that is a
+# secret compared. Issue 2026-10-12-sigil-has-no-runtime-logging; CHANGELOG [6.7.23]
+
+# Log that the peer's certificate was refused, and why; `purpose` is the role it was judged for
+# (_TN_PURPOSE_SERVER: the server's, by a client). Returns 0.
+fn _tn_log_cert(ctx, purpose, reason): i64 {
+    var op = "tls_native server certificate";
+    if (purpose == _TN_PURPOSE_CLIENT) { op = "tls_native client certificate"; }
+    return _sigil_log_warn(op, reason, load64(ctx + TLS_CTX_OFF_HOST));
+}
+
+# _tn_log_cert for a leaf _x509_parse_st answered `st` for: -1 is an arena with no room, a failure of
+# the machine (ERROR), anything else a certificate that does not parse. Returns 0.
+fn _tn_log_unparsed(ctx, purpose, st): i64 {
+    if (st < 0) { return _sigil_log_error("tls_native", "out of memory", load64(ctx + TLS_CTX_OFF_HOST)); }
+    return _tn_log_cert(ctx, purpose, "it does not parse");
+}
+
+# Log that the peer did not prove it holds its certificate's key. Returns 0.
+fn _tn_log_sig(ctx, purpose): i64 {
+    var op = "tls_native server handshake";
+    if (purpose == _TN_PURPOSE_CLIENT) { op = "tls_native client handshake"; }
+    return _sigil_log_warn(op, "the signature does not verify under the certificate's key",
+      load64(ctx + TLS_CTX_OFF_HOST));
+}
+
+# The chain refused: logged with `reason`, the ctx failed. Returns TLS_ERR_CERT_INVALID.
+fn _tn_chain_refuse(ctx, purpose, reason): i64 {
+    _tn_log_cert(ctx, purpose, reason);
+    return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID);
 }
 
 # The chain verifier both roles share (6.6.14): `leaf` (a parsed x509 cert, or 0), `inters` (the
@@ -3893,47 +4047,54 @@ fn _tn_nc_below_ok(ca, path, n): i64 {
 # kept, and each candidate CA — every intermediate and the trust anchor — must allow all of it
 # (_tn_nc_below_ok) inside the conjunction that SELECTS it: one that does not is skipped, as a
 # wrongly purposed CA is. CHANGELOG [6.7.18]
+# ⛔ 6.7.19 — WHY `spent`: every step of this search runs on certificates the peer chose, before it
+# is authenticated, and nothing bounded their sum (sigil bounds one nameConstraints check): ~300
+# signatures and ~3,000 constraint checks for one Certificate message. One budget per search
+# (_TN_CHAIN_SIG_MAX / _TN_CHAIN_NC_MAX, above _tn_nc_cost) pays for each step before it runs, and
+# the pair _x509_verify_link has just checked is not checked again. CHANGELOG [6.7.19]
 fn _tn_verify_chain(ctx, leaf, inters, now_unix, purpose): i64 {
+    var spent: i64[2];
+    return _tn_chain_search(ctx, leaf, inters, now_unix, purpose, &spent);
+}
+
+# _tn_verify_chain's search, recording what it spent in `spent` ([0] the signature work, in P-256
+# verifies, [1] the nameConstraints units; zeroed here) — the tests read it. CHANGELOG [6.7.19]
+fn _tn_chain_search(ctx, leaf, inters, now_unix, purpose, spent): i64 {
+    store64(spent, 0);
+    store64(spent + 8, 0);
     var path: i64[_TN_CHAIN_PATH_MAX];      # path[0] the leaf, path[k] the CA selected at depth k - 1
     path[0] = leaf;
     var rootset = load64(ctx + TLS_CTX_OFF_CA_ROOT);
-    if (leaf == 0) { return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID); }
-    if (rootset == 0) { return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID); }
-    if (_x509_in_window(leaf, now_unix) == 0) { return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID); }
+    if (leaf == 0) { return _tn_chain_refuse(ctx, purpose, "the peer sent none"); }
+    if (rootset == 0) { return _tn_chain_refuse(ctx, purpose, "no trust roots are loaded"); }
+    if (_x509_in_window(leaf, now_unix) == 0) {
+        return _tn_chain_refuse(ctx, purpose, "it has expired or is not valid yet");
+    }
     # CYRIUS-2026-0002 (v6.1.36): the leaf must permit the TLS identity it is used as.
-    if (_tn_leaf_purpose_ok(leaf, purpose) != 1) { return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID); }
+    if (_tn_leaf_purpose_ok(leaf, purpose) != 1) {
+        return _tn_chain_refuse(ctx, purpose, "its keyUsage or extendedKeyUsage does not allow this use");
+    }
     # 6.7.12: the root set's trust policy (Windows' disallowed list and store, the per-root issuance
     # bound) binds every certificate of the path — the leaf here, each CA where it is selected.
     var pol = load64(ctx + TLS_CTX_OFF_CA_POLICY);
-    if (_tn_pol_denied(pol, leaf) == 1) { return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID); }
+    if (_tn_pol_denied(pol, leaf) == 1) {
+        return _tn_chain_refuse(ctx, purpose, "the trust policy of its roots distrusts it");
+    }
     var ni = 0;
     if (inters != 0) { ni = load64(inters); }
     var rcount = load64(rootset);
     var cur = leaf;
     var depth = 0;
     while (depth <= ni + 1) {
+        # Why no certificate below certified `cur`: the last one that named itself its issuer and was
+        # refused, else that there was none.
+        var why = "its chain does not reach a trusted root";
         # (1) Anchor: a trusted root that issuer-matches AND signs `cur`.
         var ri = 0;
         while (ri < rcount) {
-            var R = load64(rootset + 8 + ri * 8);
-            if (_x509_issuer_matches(cur, R) == 1) {
-                if (_x509_in_window(R, now_unix) == 1) {
-                    if (x509_cert_is_ca(R) == 1) {
-                        if (_x509_verify_link(cur, R) == 1) {
-                            # CYRIUS-2026-0002: the anchoring root must assert keyCertSign
-                            # (if it has keyUsage) + honor pathLen for `depth`;
-                            # 6.6.16: and its EKU must permit `purpose`; 6.7.12: and the policy
-                            # must let it anchor this leaf; 6.7.18: and its nameConstraints must
-                            # allow the whole path below it.
-                            if (_tn_ca_signer_ok(R, depth, purpose) == 1) {
-                                if (_tn_pol_anchor_ok(pol, R, leaf) == 1) {
-                                    if (_tn_nc_below_ok(R, &path, depth + 1) == 1) { return TLS_OK; }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            var tr = _tn_chain_try(load64(rootset + 8 + ri * 8), 1, &path, depth, now_unix, purpose, pol, spent, &why);
+            if (tr == 1) { return TLS_OK; }
+            if (tr < 0) { return _tn_chain_refuse(ctx, purpose, why); }
             ri = ri + 1;
         }
         # (2) Else follow ONE signing intermediate up (CA + in-window + verified).
@@ -3942,40 +4103,77 @@ fn _tn_verify_chain(ctx, leaf, inters, now_unix, purpose): i64 {
         while (ii < ni) {
             var P = load64(inters + 8 + ii * 8);
             if (P != cur) {
-                if (_x509_issuer_matches(cur, P) == 1) {
-                    if (x509_cert_is_ca(P) == 1) {
-                        if (_x509_in_window(P, now_unix) == 1) {
-                            if (_x509_verify_link(cur, P) == 1) {
-                                # CYRIUS-2026-0002: signing intermediate must assert
-                                # keyCertSign + honor pathLen for `depth`;
-                                # 6.6.16: and its EKU must permit `purpose`; 6.7.12: and the
-                                # policy must not distrust it; 6.7.18: and its nameConstraints
-                                # must allow the whole path below it.
-                                if (_tn_ca_signer_ok(P, depth, purpose) == 1) {
-                                    if (_tn_pol_denied(pol, P) == 0) {
-                                        if (_tn_nc_below_ok(P, &path, depth + 1) == 1) { nextp = P; ii = ni; }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                var tp = _tn_chain_try(P, 0, &path, depth, now_unix, purpose, pol, spent, &why);
+                if (tp < 0) { return _tn_chain_refuse(ctx, purpose, why); }
+                if (tp == 1) { nextp = P; ii = ni; }
             }
             ii = ii + 1;
         }
-        if (nextp == 0) { return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID); }
+        if (nextp == 0) { return _tn_chain_refuse(ctx, purpose, why); }
         cur = nextp;
         depth = depth + 1;
         # A path no peer can send (the Certificate parsers keep 16 intermediates) is refused.
-        if (depth >= _TN_CHAIN_PATH_MAX) { return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID); }
+        if (depth >= _TN_CHAIN_PATH_MAX) { return _tn_chain_refuse(ctx, purpose, "its chain is too long"); }
         path[depth] = cur;
     }
-    return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID);
+    return _tn_chain_refuse(ctx, purpose, "its chain is too long");
+}
+
+# One candidate issuer `ca` of path[depth] — a trust root when `anchor` is 1, else one of the
+# peer's intermediates — through the conjunction that selects it: 1 when it is selected (an
+# anchor ends the search), 0 when it is skipped, -1 when the search's `spent` cannot pay for its
+# signature or a nameConstraints check (_tn_chain_spend; the search ends). A `ca` that names itself
+# the issuer and is not selected leaves its reason in *why (_sigil_why), for the log. CHANGELOG [6.7.23]
+# CYRIUS-2026-0002 (v6.1.36): a CA in window that signs `cur`, asserting keyCertSign (if it has
+# keyUsage) and honouring pathLen for `depth`; 6.6.16: its EKU must permit `purpose`; 6.7.12: the
+# policy `pol` must let a root anchor the leaf, and must not distrust an intermediate; 6.7.18: its
+# nameConstraints must allow the whole path below it. CHANGELOG [6.7.19]: one function for both arms.
+fn _tn_chain_try(ca, anchor, path, depth, now_unix, purpose, pol, spent, why): i64 {
+    var cur = load64(path + depth * 8);
+    if (_x509_issuer_matches(cur, ca) != 1) { return 0; }
+    if (_x509_in_window(ca, now_unix) != 1) {
+        return _sigil_why(why, "a CA of its chain has expired or is not valid yet");
+    }
+    if (x509_cert_is_ca(ca) != 1) { return _sigil_why(why, "a certificate of its chain is not a CA's"); }
+    if (_tn_chain_spend(spent, _tn_sig_cost(ca), _tn_link_nc_cost(cur, ca)) == 0) { return _tn_why_budget(why); }
+    if (_x509_verify_link(cur, ca) != 1) { return _tn_why_link(why, cur, ca); }
+    if (_tn_ca_signer_ok(ca, depth, purpose) != 1) {
+        return _sigil_why(why, "a CA's keyUsage, extendedKeyUsage or pathLenConstraint does not allow its chain");
+    }
+    if (anchor == 1) {
+        if (_tn_pol_anchor_ok(pol, ca, load64(path)) != 1) {
+            return _sigil_why(why, "the trust policy of its root does not cover it");
+        }
+    } else {
+        if (_tn_pol_denied(pol, ca) != 0) {
+            return _sigil_why(why, "the trust policy of the roots distrusts a CA of its chain");
+        }
+    }
+    var below = _tn_nc_below_ok(ca, path, depth + 1, depth, spent);
+    if (below < 0) { return _tn_why_budget(why); }
+    if (below == 0) { return _sigil_why(why, "a name is outside a CA's nameConstraints"); }
+    return below;
+}
+
+# _tn_chain_try's answer when the search cannot pay for the next step: -1, with that reason in *why.
+fn _tn_why_budget(why): i64 {
+    _sigil_why(why, "verifying its chain takes more work than the limit allows");
+    return 0 - 1;
+}
+
+# Why _x509_verify_link refused `ca` as the issuer of `cur`, in *why; returns 0. It is the signature
+# and then `ca`'s own nameConstraints, so the second is asked again here, and only with the log on.
+fn _tn_why_link(why, cur, ca): i64 {
+    if (sigil_observability_is_enabled()) {
+        if (_x509_link_nc_ok(cur, ca) == 0) { return _sigil_why(why, "a name is outside a CA's nameConstraints"); }
+    }
+    return _sigil_why(why, "a signature of its chain does not verify");
 }
 
 # Client: verify the server's certificate chain — its leaf and the intermediates it sent, as a TLS
 # server identity — by the path building of _tn_verify_chain (above; v6.1.19, RFC 5280 §6.1 /
-# RFC 8446 §4.4.2). `now_unix` is the validation time (the caller supplies it). Returns TLS_OK on a
+# RFC 8446 §4.4.2). `now_unix` is the validation time (the caller supplies it); 0 checks no dates, the
+# caller's own choice — a handshake never passes an unreadable clock's 0 here (_tn_verify_now). Returns TLS_OK on a
 # verified path to a trusted, in-window CA root, else TLS_ERR_CERT_INVALID (the ctx failed).
 fn tls_native_client_verify_chain(ctx, now_unix): i64 {
     if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }

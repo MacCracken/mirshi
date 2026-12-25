@@ -61,7 +61,7 @@ in the child; `icmp_echo_ex#100` is `icmp_echo#55` with the caller's clamped tim
   writes the records it produces and answers -1 at the first it cannot write, after any earlier ones
   landed. A caller that stores a `readdir_at` cursor as an ext2 offset (rather than handing it back) sees
   a different number. `proclist` shows no kernel threads and no cpu/rss figures. `spawn_limits` refuses
-  until 1.13.2. Relative readdir / statfs paths resolve from mirshi's working directory until `chdir#112`
+  until the caps are enforced. Relative readdir / statfs paths resolve from mirshi's working directory until `chdir#112`
   lands (1.13.1).
 - **Neutral** — the per-record name is a new 32-byte field in every child record (`CHILD_REC_SIZE` 216).
 

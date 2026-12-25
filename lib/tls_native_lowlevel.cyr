@@ -238,8 +238,9 @@ var TLS_SHA384_CTX_LEN = _TLS_SHA384_CTX_LEN;
 
 # Initialize a transcript-hash accumulator. `hash_algo` is one of
 # TLS_HASH_SHA256 / TLS_HASH_SHA384. Returns a state handle (>0) or
-# 0 on OOM / invalid algo. Free implicit — the bump allocator
-# reclaims on alloc_reset.
+# 0 on OOM / invalid algo (a refused hash context gives the state
+# block back to `a`; CHANGELOG [6.7.21]). Free implicit — the bump
+# allocator reclaims on alloc_reset.
 # v6.2.25: arena-parameterized transcript ctor. `a` (Allocator handle, 0 = global
 # bump) backs both the 16-B state and the SHA-256/384 hash context, drawn via the
 # alloc-free sigil sha*_init_into so the hash ctx lands in the caller's arena
@@ -258,13 +259,19 @@ fn tls_native_transcript_init_in(a, hash_algo): i64 {
     if (hash_algo == TLS_HASH_SHA256) {
         if (a == 0) { hctx = alloc(_TLS_SHA256_CTX_LEN); }
         if (a != 0) { hctx = alloc_via(a, _TLS_SHA256_CTX_LEN); }
-        if (hctx == 0) { return 0; }
+        if (hctx == 0) {
+            if (a != 0) { free_via(a, state); }   # the bump (a == 0) frees nothing
+            return 0;
+        }
         sha256_init_into(hctx);
     }
     if (hash_algo == TLS_HASH_SHA384) {
         if (a == 0) { hctx = alloc(_TLS_SHA384_CTX_LEN); }
         if (a != 0) { hctx = alloc_via(a, _TLS_SHA384_CTX_LEN); }
-        if (hctx == 0) { return 0; }
+        if (hctx == 0) {
+            if (a != 0) { free_via(a, state); }   # the bump (a == 0) frees nothing
+            return 0;
+        }
         sha384_init_into(hctx);
     }
     store64(state,     hash_algo);

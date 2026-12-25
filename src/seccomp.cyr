@@ -95,8 +95,8 @@ fn _bound_allowlist(buf): i64 {
 }
 
 # Install the bounding allowlist filter on the calling (child) process. Requires
-# PR_SET_NO_NEW_PRIVS first. Returns seccomp(2)'s result (0 on success); a failure
-# is non-fatal (the child still runs, unbounded).
+# PR_SET_NO_NEW_PRIVS first. Returns seccomp(2)'s result (0 on success); on a failure
+# the caller aborts the child (_child_setup, exit 126).
 fn apply_child_bound(): i64 {
     sys_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
 

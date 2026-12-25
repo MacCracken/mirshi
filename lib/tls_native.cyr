@@ -77,6 +77,7 @@ var TLS_ERR_BUFFER_FULL = 0 - 18;        # output buffer too small
 var TLS_ERR_PROTOCOL = 0 - 19;           # state-machine violation
 var TLS_ERR_TIMEOUT = 0 - 22;            # the caller's deadline passed (tls_native_set_deadline, 6.6.13)
 var TLS_ERR_WRONG_THREAD = 0 - 23;       # libssl backend called off the main thread (lib/tls.cyr, 6.6.14)
+var TLS_ERR_CLOCK = 0 - 24;              # the wall clock is unreadable, so no certificate date can be judged (6.7.22)
 
 # ================================================================
 # Record-layer types (RFC 8446 §5.1, RFC 5246 §6.2)
@@ -211,6 +212,16 @@ enum TlsCcsPolicy {
     _TN_CCS_REFUSE = 0;         # no CCS here: before the first ClientHello, or after the peer's Finished
     _TN_CCS_MAY = 1;            # TLS 1.3 middlebox compatibility: one CCS per connection, dropped
     _TN_CCS_MUST = 2;           # TLS 1.2: exactly one CCS, directly before the peer's Finished
+}
+
+# How the peer's NEXT record is protected when a handshake write of ours goes out, so how the alert it may have
+# queued behind a failed write is read (_tn_hs_write_fail, lib/tls_native_conn.cyr). Each write site names its
+# phase. Private. CHANGELOG [6.7.22]
+enum TlsHsWritePhase {
+    _TN_WR_CLEAR = 0;           # 1.3 up to the ServerHello: plaintext (one CCS may come first)
+    _TN_WR_HS = 1;              # 1.3, the server's flight: the client's handshake keys (one CCS may come first)
+    _TN_WR_12 = 2;              # 1.2 before the peer's CCS was read: plaintext, the 1.2 keys once it comes
+    _TN_WR_FIN = 3;             # the peer's Finished was read: its handshake or application keys; 1.2's keys
 }
 
 # ================================================================

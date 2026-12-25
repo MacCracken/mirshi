@@ -4,6 +4,100 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-24
+
+Toolchain `6.7.18` → `6.7.24`, and epoll and connect as agnos 1.57.17 and 1.57.18 have them. The 6.7.24 agnos
+stdlib is written for that kernel, and mirshi answered as an older one
+([ADR 0021](docs/adr/0021-epoll-1-57-17-form-held-timed-wait.md)). A minor version, because some answers
+change on purpose: see *Changed*.
+
+### Added
+
+- **`epoll_ctl#20` op 3 (SET)**: a target's whole interest (`EPOLLIN` / `EPOLLOUT` / `EPOLLRDHUP`) from a4, or its
+  deletion with 0. The target is an open signalfd or timerfd, or `EP_TCP | id` for one of the caller's TCP conns or
+  listeners; anything else is -1. It was -1 for everything.
+- **`epoll_wait#21`'s timed wait** (`EPW_TIMED`, bit 32 of `max`): a4 ms, never less, no limit when negative, and no
+  idle at 0. A signal posted during the wait that is neither blocked nor SIGCONT ends it with -4. mirshi answered such
+  a call as a poll, whatever the timeout. The stdlib's `sys_epoll_wait` makes it once `#114` has answered; until now
+  it polled and slept in turn.
+- **Waiting processes do not slow the others.** A process in a timed wait stays stopped at its call, and the
+  supervisor sleeps until another process stops, a watched socket is ready, or a deadline or timer passes. That takes
+  no measurable CPU time (0 of 200 ticks in 2 s). A process that makes 20 calls took 1 to 22 ms from its start to its
+  end, and no longer beside one, two, three or fourteen waiting ones than beside none (20 runs each, on a busy
+  machine). Under 1.13.1, where the same waiting processes poll, it took 2 to 12 ms beside none, 10 to 450 ms beside
+  one and 18 ms to 16 s beside two (10 runs each), and had not finished after 60 s beside three.
+- **`sock_connect#47`'s own deadline** (`SC_TIMED`, bit 32 of the source port): a4 ms instead of ~8 s. With 0 the id
+  comes back at once and epoll says how the connect ended: `EPOLLOUT`, or `EPOLLERR | EPOLLHUP`. It waited ~8 s
+  whatever the caller asked.
+- **`power_source#114`** → 0, "cannot say". The stdlib (6.7.22 on) asks it once per process and takes -1 for a kernel
+  older than 1.57.18. So under mirshi `sys_chdir` and `sys_getcwd` refused (-38) what it has answered since 1.13.1,
+  `sys_fsync` synced every filesystem instead of one file, and `net_connect_nb` waited ~8 s whatever its timeout.
+  All of them take the 1.57.18 path now, with no `ENOSYS` line.
+
+### Changed
+
+- **epoll reports what happened to a socket**, in the kernel's masks: a refused or reset conn is
+  `IN | ERR | HUP` and a closed peer `IN | RDHUP`, to a watch that op 3 set and as far as it asked (`ERR` and `HUP`
+  always come). A watch op 1 set still reports `IN`.
+- **`epoll_ctl#20` op 1 refuses a tagged socket handle** (bit 30) and any other number that is no fd of the 32-entry
+  table, as the kernel does. mirshi read a handle as `id & 7`, a guess that was wrong once the stdlib's table and
+  its own differed. A program that relied on it was refused by a kernel; `EP_TCP | id` with op 3 is the way.
+- **epoll cannot watch a UDP id** any more: on the kernel an `EP_TCP` target is a TCP id.
+- An instance holds 128 watches, the kernel's limit (8 before).
+- `epoll_wait#21` checks the whole events buffer before it looks at anything, as the kernel does, so a buffer the
+  caller cannot write is -1 even when nothing is ready. An untimed call costs about 3 µs more with it: 20,000 polls of
+  a ready signalfd took 765 ms of CPU time where 1.13.1 took 702 ms (best of 25 alternating runs, on a busy machine).
+  50,000 calls of `getpid#2` and of `getrandom#45` are unchanged (-0.6 % and -0.4 %).
+- `proclist#99` shows a process in a timed `epoll_wait#21` as blocked (6).
+- A Linux signal sent from outside mirshi to a process in a timed wait can take up to 250 ms to reach it. SIGKILL is
+  immediate.
+- mirshi now needs a signalfd for itself, to hear of a stopped process while it sleeps. If it cannot have one it says
+  so and exits 125.
+- **A Linux signal that mirshi's launcher had blocked is not blocked in the agnos program any more.** A new agnos process
+  has none blocked. A SIGTERM or SIGHUP sent to such a program ends it now; it used to stay queued. A signal that the
+  launcher ignores is still ignored.
+- **Toolchain:** the `6.7.24` pin, `lib/` re-vendored (`cyrius lib sync --full`, 92 files changed and 11 new) and
+  `cyrius.lock` regenerated. `SYS_CLOCK_GETTIME`, `SYS_READLINKAT` and `AT_REMOVEDIR` are the stdlib's now. The
+  binary is 226,536 bytes (272,088 at 6.7.18).
+- CI and the release workflow download the toolchain installer to a file, with retries, and then run it. `sh`
+  used to run whatever part of it had arrived.
+
+### Security
+
+- **An agnos program is never run untraced.** Its exec stops for mirshi by a SIGTRAP. Where mirshi's launcher had that
+  signal blocked, the program inherited the block, the stop never came, and it ran as a plain Linux process: its
+  numbers were Linux calls, and under `--root` it could read files outside the root. The same happened where an outer
+  seccomp filter refuses `ptrace`. 1.13.1 does both. Now every child clears its signal mask before the exec, and one
+  that cannot be traced, or cannot clear the mask, is not run: mirshi says so and exits 126.
+
+### Tests
+
+- `cyrius test` 743/0 (616): the watch list, the masks, the wait's argument, deadline and verdict, and the
+  connect's wait, against the kernel's numbers.
+- New gate `scripts/it/net_connect_dl.sh` (in CI): a connect that succeeds, one that is refused and one that goes
+  nowhere (a listener whose queue is full), waited for and not; and the stdlib's `net_connect_nb`, `fd_wait_ready`,
+  `sys_chdir`, `sys_getcwd` and `sys_fsync`.
+- `scripts/it/epoll.sh` and `epoll_wait.sh` cover op 3, the refusals, the timed wait (with signals that do and do not
+  end it) and the socket events. Five processes wait at once while a sixth runs, also when mirshi's launcher ignores
+  SIGCHLD; an echo server waits without a limit, alone and beside twelve processes that never stop calling; two
+  processes wake each other 2400 times; a waiting process gets the signals sent from outside mirshi, also when mirshi's
+  launcher blocks every signal; and a wait uses next to no CPU, before such a signal and after it. Eight such signals,
+  one after the other, have to arrive within 3 s: they take about 2 s, and about 4 s when the loop looks every 500 ms
+  and not every 250. The untimed checks make the 3-argument call by number, because the stdlib's wrapper now takes a
+  timeout.
+- `scripts/it/supervisor_hardening.sh` runs a program that would read a file outside `--root` by Linux numbers: under a
+  launcher that blocks SIGTRAP it is traced as ever, and where `ptrace` or the change of the signal mask is refused it is
+  not run.
+
+### Documentation
+
+- The coverage matrix, ADR 0015 and `state.md` said that a pipe read with no writer stops the supervisor. It stops
+  the reading process only; the others run. A comment in `scripts/it/pipe.sh` said so too.
+- The CLI reference names the new causes of the exit codes 125 and 126, and their messages.
+- ADR 0015, `state.md` and a comment in `src/dispatch.cyr` said that a pipe serves one process only. A spawned process
+  inherits its ends since 1.13.1.
+- The roadmap's planned 1.13.2 to 1.13.4 are 1.14.1 to 1.14.3, and each later line is one minor up.
+
 ## [1.13.1] - 2026-11-12
 
 The process environment (agnos 1.57.18): a working directory per process, the kernel's init env, and what a

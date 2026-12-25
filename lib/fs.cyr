@@ -108,8 +108,48 @@ fn path_has_ext(path: Str, ext: Str): i64 {
     return str_ends_with(path, ext);
 }
 
-# The lister behind dir_list / dir_list_checked: push `path`'s entry names (cloned Strs)
-# onto `entries`; 0, or a negative error (see dir_list_checked). One arm per target.
+# One directory entry onto a lister's vecs (every target's _fs_list calls it): the `nl` name bytes
+# at `name`, or with `join` 1 the path `path`/name as path_join spells it, pushed onto `names` as a
+# Str of its own; and, unless `types` is 0, its DT_* type onto `types`. A `type` of 0 (DT_UNKNOWN:
+# the filesystem does not say) is asked of the filesystem: a symlink, else a directory, else a file.
+# Header and bytes are one allocation. 0, or -12 (ENOMEM) when it is refused. CHANGELOG [6.7.22]
+fn _fs_entry(path: Str, join, name, nl, type, names, types): i64 {
+    var pl = 0;
+    var sep = 0;
+    if (join == 1) {
+        pl = str_len(path);
+        if (pl > 0) {
+            if (load8(str_data(path) + pl - 1) != 47) { sep = 1; }
+        }
+    }
+    var e = alloc(16 + pl + sep + nl + 1);
+    if (e == 0) { return 0 - 12; }
+    var p = e + 16;
+    store64(e, p);
+    store64(e + 8, pl + sep + nl);
+    if (pl > 0) { memcpy(p, str_data(path), pl); }
+    if (sep == 1) { store8(p + pl, 47); }
+    memcpy(p + pl + sep, name, nl);
+    store8(p + pl + sep + nl, 0);
+    vec_push(names, e);
+    if (types == 0) { return 0; }
+    if (type == 0) {
+        var full = e;
+        if (join == 0) { full = path_join(path, e); }
+        type = DT_REG;
+        if (is_symlink(full) == 1) { type = DT_LNK; }
+        elif (is_dir(full) == 1) { type = DT_DIR; }
+    }
+    vec_push(types, type);
+    return 0;
+}
+
+# THE LISTER (one arm per target; Windows' is in lib/fs_win.cyr) behind dir_list*, the walkers and
+# lib/audit_walk.cyr's: every entry of `path` but `.` and `..` through _fs_entry, with the type the
+# directory itself records (getdents' d_type, agnos' type byte, the find data's attributes), so a
+# walk asks the filesystem about no entry. dir_walk used to drop the type, then stat each entry up to
+# twice and readlink the directories: 4,126 stats and 143 readlinks over 1,920 files. Returns 0, or a
+# negative error (see dir_list_checked) with whatever was read before it on the vecs. CHANGELOG [6.7.22]
 #
 # v5.9.6 fix: clone each filename out of the getdents64 batch
 # buffer before pushing to the vec. Pre-fix `vec_push(entries,
@@ -139,7 +179,7 @@ fn path_has_ext(path: Str, ext: Str): i64 {
 # Inlined (strlen + sys_open) rather than reaching up to io.cyr's file_open so
 # this base lib keeps its existing dependency surface (string.cyr supplies
 # strlen). See 2026-06-18-stdlib-native-agnos-abi-fs.md.
-fn _dir_list_into_vec(path: Str, entries): i64 {
+fn _fs_list(path: Str, names, types, join): i64 {
     var dp[4096];
     var dn = _fs_cpath(path, &dp, 4096);                # 6.6.11: exactly the Str's bytes
     if (dn < 0) { return 0 - 1; }
@@ -172,9 +212,13 @@ fn _dir_list_into_vec(path: Str, entries): i64 {
                     }
                 }
                 if (skip == 0) {
-                    # str_from_buf copies exactly namelen bytes + NUL-terminates
-                    # (the agnos record's name has no terminator of its own).
-                    vec_push(entries, str_from_buf(name, namelen));
+                    # agnos' type byte: 1 file, 2 directory, 3 symlink, 0 unknown.
+                    var ty = load8(buf + pos + 2);
+                    if (ty == 2) { ty = DT_DIR; }
+                    elif (ty == 3) { ty = DT_LNK; }
+                    elif (ty != 0) { ty = DT_REG; }
+                    var er = _fs_entry(path, join, name, namelen, ty, names, types);
+                    if (er < 0) { sys_close(fd); return er; }
                 }
                 pos += reclen;
             }
@@ -185,7 +229,7 @@ fn _dir_list_into_vec(path: Str, entries): i64 {
 }
 #endif
 #ifndef CYRIUS_TARGET_AGNOS
-fn _dir_list_into_vec(path: Str, entries): i64 {
+fn _fs_list(path: Str, names, types, join): i64 {
     var cpath[4096];
     if (_fs_cpath(path, &cpath, 4096) < 0) { return 0 - 1; }   # 6.6.11: exactly the Str's bytes
     # O_DIRECTORY: the kernel refuses a non-directory at path resolution (-ENOTDIR). With
@@ -196,15 +240,15 @@ fn _dir_list_into_vec(path: Str, entries): i64 {
     # ⛔ v6.5.11: STACK scratch, not alloc(). Both buffers are dead the moment this fn
     # returns, but the default allocator is a BUMP allocator — it has no free — so each
     # call permanently burned 4104 B. Measured before the fix: dir_list 176 B/entry,
-    # is_dir 4104 B PER CALL, and because dir_walk calls is_dir once per entry,
-    # dir_walk cost 4443 B/entry — ~25x the dir_list it wraps.
+    # is_dir 4104 B PER CALL, and because dir_walk called is_dir once per entry (until
+    # 6.7.22), dir_walk cost 4443 B/entry — ~25x the dir_list it wraps.
     #
     # A stack local is the right answer rather than a file-scope scratch buffer: it is
     # inherently per-call and therefore per-THREAD, so it costs no thread-safety (today
     # every caller owns its own buffer and a shared scratch would have taken that away),
     # and it needs no thread-local slot — those are a scarce, collision-prone resource
     # here (tests/gates/concurrency/thread_local_slot_collision.sh exists for that reason).
-    # Safe under dir_walk's recursion: dir_list/is_dir are leaves, so their frames pop
+    # Safe under dir_walk's recursion: _fs_list/is_dir are leaves of it, so their frames pop
     # before the recursive call and the 4 KB is never held down the stack.
     var sbuf[4096];
     var buf = &sbuf;
@@ -242,7 +286,8 @@ fn _dir_list_into_vec(path: Str, entries): i64 {
                     }
                 }
                 if (skip == 0) {
-                    vec_push(entries, str_clone(str_from(name)));
+                    var er = _fs_entry(path, join, name, strlen(name), dtype, names, types);
+                    if (er < 0) { sys_close(fd); return er; }
                 }
                 pos += reclen;
             }
@@ -253,6 +298,11 @@ fn _dir_list_into_vec(path: Str, entries): i64 {
 }
 #endif
 #endif
+
+# `path`'s entry names alone onto `entries` (dir_list, dir_list_checked): _fs_list's answer.
+fn _dir_list_into_vec(path: Str, entries): i64 {
+    return _fs_list(path, entries, 0, 0);
+}
 
 # List directory entries. Returns a vec of Str (the names; `.` and `..` skipped).
 #
@@ -269,7 +319,8 @@ fn dir_list(path: Str): i64 {
 # List `path` into `entries` (a vec of Str; `.` and `..` skipped). Returns 0 when the
 # whole directory was read, or a NEGATIVE error when it could not be opened or its entry
 # stream failed part-way (the open's / read's errno on Linux and macOS, -1 on agnos and
-# Windows); `entries` then holds whatever was read before the failure.
+# Windows; -12 on every target when an allocation is refused); `entries` then holds whatever
+# was read before the failure.
 #
 # ⛔ 6.6.10 — THE ERROR CHANNEL. `dir_list` folded both failures into "an empty directory":
 # the open error returned the empty vec and `getdents` returning -EACCES/-EIO ended the
@@ -359,7 +410,7 @@ fn dir_list_into(path: Str, scratch, scratch_len, names, names_cap, offs, max_en
     #ifndef CYRIUS_TARGET_AGNOS
     var cpath[4096];
     if (_fs_cpath(path, &cpath, 4096) < 0) { return 0 - 1; }   # 6.6.11: exactly the Str's bytes
-    var fd2 = sys_open(&cpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);   # a FIFO must not block: see _dir_list_into_vec
+    var fd2 = sys_open(&cpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);   # a FIFO must not block: see _fs_list
     if (fd2 < 0) { return 0 - 1; }
     var basep[8];
     store64(&basep, 0);
@@ -407,13 +458,8 @@ fn dir_list_into(path: Str, scratch, scratch_len, names, names_cap, offs, max_en
 
 # List directory entries with full paths
 fn dir_list_full(path: Str): i64 {
-    var names = dir_list(path);
     var full = vec_new();
-    var di = 0;
-    while (di < vec_len(names)) {
-        vec_push(full, path_join(path, vec_get(names, di)));
-        di += 1;
-    }
+    _fs_list(path, full, 0, 1);
     return full;
 }
 
@@ -431,7 +477,7 @@ fn is_dir(path: Str): i64 {
     var fd = sys_open(&dp, dn, AO_DIRECTORY);           # agnos: (name, namelen, AO_DIRECTORY)
     if (fd < 0) { return 0; }
     # v6.5.11: STACK scratch — see the note in dir_list. is_dir was the DOMINANT
-    # allocation cost in this file, not dir_list: dir_walk calls it once per entry.
+    # allocation cost in this file, not dir_list: dir_walk called it once per entry until 6.7.22.
     var sbuf[4096];
     var buf = &sbuf;
     var n = sys_getdents(fd, buf, 4096);
@@ -451,7 +497,7 @@ fn is_dir(path: Str): i64 {
 # still 1 (the walkers' `is_symlink` loop guard is unchanged). `STAT_MODE` is per target
 # (24 x86-Linux, 16 aarch64-Linux, 4 macOS-arm64, 8 macOS-x86 legacy stat) — the offsets
 # `_xdir_exists` in lib/io.cyr reads, verified on every host. The buffer is on the STACK
-# (v6.5.11: dir_walk calls this once per entry). CHANGELOG [6.6.10]
+# (v6.5.11: dir_walk called this once per entry, until 6.7.22). CHANGELOG [6.6.10]
 fn is_dir(path: Str): i64 {
     var st[256];
     var cpath[4096];
@@ -495,7 +541,9 @@ var DIR_WALK_MAX_DEPTH = 64;
 #
 # readlink is the portable test — it returns the target length (>= 0) for a symlink and
 # -EINVAL for anything else. Present on x86-linux (#89), macOS (#89), aarch64-linux (via
-# readlinkat #78) and agnos.
+# readlinkat #78). agnos asks lstat instead (_agnos_is_link, in its syscall peer): its readlink
+# refused a buffer shorter than the target through kernel 1.57.17, so the 8-byte probe answered 0 for
+# every link to more than 8 bytes, and `dir_walk` descended it. CHANGELOG [6.7.22]
 # ⛔ 6.6.9 — THE PE ARM RETURNED 0 FOR EVERYTHING, which failed OPEN in two places:
 # `dir_walk` descended every junction and directory symlink on Windows (the loop guard
 # above never fired there), and cyrius's own symlinked-lib write refusal
@@ -516,7 +564,7 @@ fn is_symlink(path: Str): i64 {
     # Exactly the Str's bytes (a Str need not be NUL-terminated), as a NARROW UTF-8 path the
     # emitter decodes and, past 247 units, `\\?\`-prefixes (6.6.12 — it was widened here with
     # no prefix and refused past 519 bytes, so a link on a long path answered 0). Both buffers
-    # are on the STACK — dir_walk calls this for every entry, and a bump-allocated pair per call
+    # are on the STACK — dir_walk called this for every entry, and a bump-allocated pair per call
     # leaked ~600 B + 2x the path each time. A path that is not valid UTF-8 answers 0.
     var zb[32776];
     var p = _fs_zpath(path, 0, &zb, 32776);
@@ -532,13 +580,14 @@ fn is_symlink(path: Str): i64 {
     return 0;
     #endif
     #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
     var lbuf[8];
+    #endif
     var cpath[4096];
     var cn = _fs_cpath(path, &cpath, 4096);             # 6.6.11: exactly the Str's bytes
     if (cn < 0) { return 0; }
     #ifdef CYRIUS_TARGET_AGNOS
-    if (sys_readlink(&cpath, cn, &lbuf, 8) >= 0) { return 1; }
-    return 0;
+    return _agnos_is_link(&cpath, cn);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     if (sys_readlink(&cpath, &lbuf, 8) >= 0) { return 1; }
@@ -590,18 +639,24 @@ fn _dir_walk_d(path: Str, results, depth, failed, prunes = 0): i64 {
         syscall(SYS_WRITE, 2, "\n  a symlink loop or a pathologically deep tree — subtree NOT walked.\n", 72);
         return vec_len(results);
     }
-    var entries = vec_new();
-    var lr = _dir_list_into_vec(path, entries);
+    var paths = vec_new();
+    var types = vec_new();
+    var lr = _fs_list(path, paths, types, 1);
     if (lr < 0) { _dir_walk_unlisted(path, failed, depth, lr); }
-    for (var wi = 0; wi < vec_len(entries); wi += 1) {
-        var name = vec_get(entries, wi);
-        if (!_fs_pruned(name, prunes)) {
-            var full = path_join(path, name);
-            # v6.5.12: a symlinked DIRECTORY is recorded but never DESCENDED (loop guard);
-            # a symlinked FILE is recorded exactly as before. See is_symlink.
-            if (is_dir(full) == 1 && is_symlink(full) == 1) {
-                vec_push(results, full);
-            } elif (is_dir(full) == 1) {
+    # An entry's name inside its joined path, as a Str on the stack for _fs_pruned.
+    var name[16];
+    var off = str_len(path);
+    if (off > 0) {
+        if (load8(str_data(path) + off - 1) != 47) { off += 1; }
+    }
+    for (var wi = 0; wi < vec_len(paths); wi += 1) {
+        var full = vec_get(paths, wi);
+        store64(&name, str_data(full) + off);
+        store64(&name + 8, str_len(full) - off);
+        if (!_fs_pruned(&name, prunes)) {
+            # v6.5.12: a symlinked DIRECTORY is recorded but never DESCENDED (loop guard); its type
+            # is DT_LNK, not DT_DIR. Everything that is not a directory is recorded.
+            if (vec_get(types, wi) == DT_DIR) {
                 _dir_walk_d(full, results, depth + 1, failed, prunes);
             } else {
                 vec_push(results, full);

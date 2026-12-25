@@ -668,16 +668,6 @@ fn tls_native_client_open_handshake(ctx, record, record_len, out, out_max, out_c
       out, out_max, out_ct);
 }
 
-# Client: receive + process the server's encrypted flight (.26):
-# EncryptedExtensions, Certificate, CertificateVerify, Finished, sealed
-# as one protected record. Decrypts it, feeds EE + Certificate +
-# CertificateVerify into the transcript, parses + stores the server
-# leaf cert, and **verifies the server's CertificateVerify signature**
-# over the §4.4.3 content against the cert's public key (ECDSA-P256 /
-# Ed25519; P-384 + RSA are sigil gaps → TLS_ERR_KEY_UNSUPPORTED). The
-# server Finished message is stashed for .27 (the transcript stays at
-# CH..CertificateVerify). Returns TLS_OK, TLS_ERR_AUTHN on a bad
-# signature, or another negative TLS_ERR_* (ctx → ERROR).
 # Verify a DER-encoded ECDSA-P384 signature (SHA-384). sigil ships
 # ecdsa_p384_verify on RAW r||s (96 bytes), so parse the DER SEQUENCE { r, s }
 # into a 96-byte buffer (each left-padded to 48) with sigil's _ecdsa_der_int_w.
@@ -884,7 +874,9 @@ fn tls_native_client_recv_flight(ctx, record, record_len): i64 {
     if (cp + cert_len > clist_end) { return _tn_ctx_fail(ctx, TLS_ERR_BAD_HANDSHAKE); }
     var leaf = x509_cert_alloc_into(_tn_arena(ctx));
     if (leaf == 0) { return _tn_ctx_fail(ctx, TLS_ERR_OOM); }
-    if (x509_parse_into(cbody + cp, cert_len, leaf, _tn_arena(ctx)) != 1) {
+    var lst = _x509_parse_st(cbody + cp, cert_len, leaf, _tn_arena(ctx));
+    if (lst != 1) {
+        _tn_log_unparsed(ctx, _TN_PURPOSE_SERVER, lst);
         return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID);
     }
     store64(ctx + TLS_CTX_OFF_SERVER_CERT, leaf);
@@ -954,11 +946,12 @@ fn tls_native_client_recv_flight(ctx, record, record_len): i64 {
     # An ECDSA scheme names its curve in 1.3 (RFC 8446 §4.2.3): one that is not the leaf's is refused
     # before any verify (illegal_parameter), as _tn_verify_client_sig refuses a client's. CHANGELOG [6.7.12]
     if (_tn_13_scheme_curve_ok(scheme, leaf) != 1) {
+        _tn_log_sig(ctx, _TN_PURPOSE_SERVER);
         return _tn_hs_refuse(ctx, TLS_AD_ILLEGAL_PARAMETER, TLS_ERR_AUTHN);
     }
     var ok = _tn_verify_sig_scheme(scheme, leaf, content, content_len, sig, sig_len);
     if (ok < 0) { return _tn_ctx_fail(ctx, TLS_ERR_KEY_UNSUPPORTED); }
-    if (ok != 1) { return _tn_ctx_fail(ctx, TLS_ERR_AUTHN); }
+    if (ok != 1) { _tn_log_sig(ctx, _TN_PURPOSE_SERVER); return _tn_ctx_fail(ctx, TLS_ERR_AUTHN); }
     tls_native_transcript_update(ts, plain + pos, cv_total);
     pos = pos + cv_total;
     # Finished — stash for .27 (transcript stays at CH..CertificateVerify).
@@ -1342,6 +1335,7 @@ fn _tn_send_key_update(ctx, request_update): i64 {
     var rn = _tn_seal_ct(ctx, TLS_CT_HANDSHAKE, &msg, _TLS_HANDSHAKE_HEADER_LEN + 1, &rec, 64);
     if (rn < 0) { return rn; }
     var w = _tn_io_write_all(ctx, fd, &rec, rn);
+    if (w == TLS_ERR_IO) { return _tn_queued_alert(ctx, fd); }   # the peer's alert may be queued behind it (6.7.22)
     if (w < 0) { return w; }
     return _tn_rotate_send_keys(ctx);
 }
@@ -1358,6 +1352,12 @@ fn _tn_send_key_update(ctx, request_update): i64 {
 # time — the post-handshake KeyUpdate flood.) Returns TLS_OK or a negative error.
 # CHANGELOG [6.7.18]
 fn _tn_handle_post_handshake(ctx, msg, msg_len): i64 {
+    return _tn_post_handshake(ctx, msg, msg_len, 1);
+}
+
+# _tn_handle_post_handshake, answering an update_requested KeyUpdate only when `answer` is 1: a caller whose
+# write side is gone (_tn_queued_alert) still rotates the receive keys, or could open nothing after it.
+fn _tn_post_handshake(ctx, msg, msg_len, answer): i64 {
     var pos = 0;
     while (pos + _TLS_HANDSHAKE_HEADER_LEN <= msg_len) {
         var htype = load8(msg + pos) & 0xFF;
@@ -1375,7 +1375,7 @@ fn _tn_handle_post_handshake(ctx, msg, msg_len): i64 {
             store64(ctx + TLS_CTX_OFF_KEY_UPDATES, kus);
             var rr = _tn_rotate_recv_keys(ctx);
             if (rr < 0) { return rr; }
-            if (req == 1) {
+            if (req == 1 && answer == 1) {
                 var sr = _tn_send_key_update(ctx, 0);
                 if (sr < 0) { return sr; }
             }
@@ -2701,11 +2701,12 @@ fn _tn_ct_eq(a, b, n): i64 {
 # a 2-byte extensions block after each certificate, `is13` = 1, TLS 1.2 entries do not): parse the
 # leaf and up to 16 further certificates (TLS order; an extra one that does not parse is skipped,
 # as the client skips one), verify the chain to the ctx's trust roots as a TLS CLIENT identity
-# (_tn_verify_chain, _TN_PURPOSE_CLIENT, at _tn_now_unix()) and store the leaf at
+# (_tn_verify_chain, _TN_PURPOSE_CLIENT, at _tn_verify_now(ctx)) and store the leaf at
 # TLS_CTX_OFF_CLIENT_CERT, where tls_native_get_peer_cert_der / _spki_der read it. The entries
 # must fill the list exactly. Returns TLS_OK or a negative TLS_ERR_* with the ctx failed:
 # TLS_ERR_BAD_HANDSHAKE (framing), TLS_ERR_CERT_INVALID (the leaf does not parse, or the chain
-# does not verify — no trust roots included), TLS_ERR_OOM. The DER stays in `list`'s buffer,
+# does not verify — no trust roots included), TLS_ERR_CLOCK (the wall clock cannot be read, 6.7.22),
+# TLS_ERR_OOM. The DER stays in `list`'s buffer,
 # which the parsed certs point into. CHANGELOG [6.6.14] (CYRIUS-2026-0019)
 fn _tn_server_take_client_chain(ctx, list, list_len, is13): i64 {
     var inters = _tn_alloc(ctx, 8 + 16 * 8);
@@ -2730,7 +2731,9 @@ fn _tn_server_take_client_chain(ctx, list, list_len, is13): i64 {
             # v6.2.25: parsed into the per-connection arena.
             leaf = x509_cert_alloc_into(_tn_arena(ctx));
             if (leaf == 0) { return _tn_ctx_fail(ctx, TLS_ERR_OOM); }
-            if (x509_parse_into(der, cl, leaf, _tn_arena(ctx)) != 1) {
+            var lst = _x509_parse_st(der, cl, leaf, _tn_arena(ctx));
+            if (lst != 1) {
+                _tn_log_unparsed(ctx, _TN_PURPOSE_CLIENT, lst);
                 return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID);
             }
         } elif (nint < 16) {
@@ -2744,7 +2747,9 @@ fn _tn_server_take_client_chain(ctx, list, list_len, is13): i64 {
     }
     if (leaf == 0) { return _tn_ctx_fail(ctx, TLS_ERR_BAD_HANDSHAKE); }
     store64(inters, nint);
-    var vr = _tn_verify_chain(ctx, leaf, inters, _tn_now_unix(), _TN_PURPOSE_CLIENT);
+    var now = _tn_verify_now(ctx);
+    if (now < 0) { return now; }
+    var vr = _tn_verify_chain(ctx, leaf, inters, now, _TN_PURPOSE_CLIENT);
     if (vr != TLS_OK) { return vr; }
     store64(ctx + TLS_CTX_OFF_CLIENT_CERT, leaf);
     return TLS_OK;
@@ -2869,6 +2874,7 @@ fn tls_native_server_recv_client_certificate(ctx, msg, msg_len): i64 {
     if (1 + 3 + list_len != blen) { return _tn_ctx_fail(ctx, TLS_ERR_BAD_HANDSHAKE); }
     if (list_len == 0) {
         if (load64(ctx + TLS_CTX_OFF_VERIFY) == TLS_VERIFY_FAIL_IF_NO_PEER_CERT) {
+            _tn_log_cert(ctx, _TN_PURPOSE_CLIENT, "the peer sent none");
             return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID);
         }
     } else {
@@ -2917,6 +2923,7 @@ fn tls_native_server_recv_client_certverify(ctx, msg, msg_len): i64 {
     memcpy(content + 98, th, hlen);
     var content_len = 98 + hlen;
     var vr = _tn_verify_client_sig(scheme, leaf, content, content_len, sig, sig_len, 0);
+    if (vr == TLS_ERR_AUTHN) { _tn_log_sig(ctx, _TN_PURPOSE_CLIENT); }
     if (vr != TLS_OK) { return _tn_ctx_fail(ctx, vr); }
     tls_native_transcript_update(ts, msg, _TLS_HANDSHAKE_HEADER_LEN + blen);
     return tls_native_server_transition(ctx, TLS_EV_RECV_CV);

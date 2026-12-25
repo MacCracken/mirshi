@@ -23,9 +23,9 @@ include "lib/string.cyr"
 # non-zero n). See CHANGELOG [5.4.16].
 
 # Keccak-f[1600]: 24-round permutation on a 200-byte state (25 × u64 lanes).
-# Follows the keccak.team compact reference; rho+pi uses the 24-element
-# cycle walk rather than a flat offset table, which keeps the function
-# under one screen.
+# Follows the keccak.team compact reference; rho+pi is the 24-step cycle
+# walk with each step's lane and rotation written out. No lane or rotation
+# depends on the state, so it is constant-time.
 fn _keccak_f1600(state): i64 {
     # Round constants (FIPS 202 §3.2.5 / Algorithm 5). Initialised at the
     # top of every call; 24 × 8 = 192 bytes of locals — cheap.
@@ -90,29 +90,35 @@ fn _keccak_f1600(state): i64 {
             y = y + 1;
         }
 
-        # ── RHO + PI (combined cycle walk) ──
-        # Start at lane (1,0); each step computes the next (x,y) and
-        # rotates the carried lane by the triangular offset t(t+1)/2.
-        var cx = 1;
-        var cy = 0;
-        var current = load64(state + 8);        # state[1]
-        var t = 0;
-        while (t < 24) {
-            var newX = cy;
-            var newY = (2 * cx + 3 * cy) % 5;
-            var idx = (newX + 5 * newY) * 8;
-            var offset_t = ((t + 1) * (t + 2) / 2) % 64;
-            var temp = load64(state + idx);
-            # Inline rotl64 (v5.4.16). All 24 rho+pi offsets are
-            # non-zero (1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14,
-            # 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44), so the
-            # n==0 guard from the helper is unnecessary here.
-            store64(state + idx, (current << offset_t) | (current >> (64 - offset_t)));
-            current = temp;
-            cx = newX;
-            cy = newY;
-            t = t + 1;
-        }
+        # ── RHO + PI ── the walk of the 24-lane cycle that starts at lane (1,0), written out: step t
+        # carries a lane to (y, 2x + 3y mod 5) and rotates it by t(t+1)/2 mod 64, and both are the
+        # same every time (they were computed here, two divides a step). CHANGELOG [6.7.22]
+        var cur = load64(state + 8);
+        var tmp = 0;
+        tmp = load64(state + 80); store64(state + 80, (cur << 1) | (cur >> 63)); cur = tmp;
+        tmp = load64(state + 56); store64(state + 56, (cur << 3) | (cur >> 61)); cur = tmp;
+        tmp = load64(state + 88); store64(state + 88, (cur << 6) | (cur >> 58)); cur = tmp;
+        tmp = load64(state + 136); store64(state + 136, (cur << 10) | (cur >> 54)); cur = tmp;
+        tmp = load64(state + 144); store64(state + 144, (cur << 15) | (cur >> 49)); cur = tmp;
+        tmp = load64(state + 24); store64(state + 24, (cur << 21) | (cur >> 43)); cur = tmp;
+        tmp = load64(state + 40); store64(state + 40, (cur << 28) | (cur >> 36)); cur = tmp;
+        tmp = load64(state + 128); store64(state + 128, (cur << 36) | (cur >> 28)); cur = tmp;
+        tmp = load64(state + 64); store64(state + 64, (cur << 45) | (cur >> 19)); cur = tmp;
+        tmp = load64(state + 168); store64(state + 168, (cur << 55) | (cur >> 9)); cur = tmp;
+        tmp = load64(state + 192); store64(state + 192, (cur << 2) | (cur >> 62)); cur = tmp;
+        tmp = load64(state + 32); store64(state + 32, (cur << 14) | (cur >> 50)); cur = tmp;
+        tmp = load64(state + 120); store64(state + 120, (cur << 27) | (cur >> 37)); cur = tmp;
+        tmp = load64(state + 184); store64(state + 184, (cur << 41) | (cur >> 23)); cur = tmp;
+        tmp = load64(state + 152); store64(state + 152, (cur << 56) | (cur >> 8)); cur = tmp;
+        tmp = load64(state + 104); store64(state + 104, (cur << 8) | (cur >> 56)); cur = tmp;
+        tmp = load64(state + 96); store64(state + 96, (cur << 25) | (cur >> 39)); cur = tmp;
+        tmp = load64(state + 16); store64(state + 16, (cur << 43) | (cur >> 21)); cur = tmp;
+        tmp = load64(state + 160); store64(state + 160, (cur << 62) | (cur >> 2)); cur = tmp;
+        tmp = load64(state + 112); store64(state + 112, (cur << 18) | (cur >> 46)); cur = tmp;
+        tmp = load64(state + 176); store64(state + 176, (cur << 39) | (cur >> 25)); cur = tmp;
+        tmp = load64(state + 72); store64(state + 72, (cur << 61) | (cur >> 3)); cur = tmp;
+        tmp = load64(state + 48); store64(state + 48, (cur << 20) | (cur >> 44)); cur = tmp;
+        tmp = load64(state + 8); store64(state + 8, (cur << 44) | (cur >> 20)); cur = tmp;
 
         # ── CHI ──
         # state[x,y] = T[x] ⊕ ((¬T[x+1]) ∧ T[x+2])  per row.

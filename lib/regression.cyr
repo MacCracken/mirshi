@@ -3,8 +3,8 @@
 #
 # Usage: include "lib/regression.cyr"
 # Includes its own definers (6.6.9): syscalls.cyr, alloc.cyr, string.cyr, io.cyr, vec.cyr,
-# str.cyr, result.cyr, net.cyr (v5.10.11 — `regression_network_probe` composes on
-# `net_connect_nb`).
+# str.cyr, result.cyr, chrono.cyr (sleep_ms, clock_now_ms), net.cyr (v5.10.11 —
+# `regression_network_probe` composes on `tcp_socket` + `net_connect_nb`).
 #
 # What this module provides — reusable primitives (the full list: docs/api-surface.snapshot) that
 # accumulated through cyrius's v5.9.6 → v5.9.41 dispatcher
@@ -73,6 +73,7 @@ include "lib/io.cyr"
 include "lib/vec.cyr"
 include "lib/str.cyr"
 include "lib/result.cyr"
+include "lib/chrono.cyr"
 include "lib/net.cyr"
 
 # ── Deadlines and the deadline-kill counters — SHARED by every target ──
@@ -648,7 +649,7 @@ fn _regression_kill_tree(pid, stbuf): i64 {
         }
         if (go == 1) {
             if (waited >= _REGRESSION_GRACE_MS) { go = 0; }
-            else { syscall(7, 0, 0, 10); waited = waited + 10; }
+            else { sleep_ms(10); waited = waited + 10; }
         }
     }
     _regression_tree_kill_all(n);
@@ -735,14 +736,14 @@ fn regression_terminate_children(grace_ms): i64 {
     var left = _regression_reap_ended();
     while (left >= 0 && waited < grace_ms) {
         _regression_term_children_once();
-        syscall(7, 0, 0, 10);
+        sleep_ms(10);
         waited = waited + 10;
         left = _regression_reap_ended();
     }
     var rounds = 0;
     while (left >= 0 && rounds < 300) {
         _regression_tree_kill_all(_regression_tree_collect(me));
-        syscall(7, 0, 0, 10);
+        sleep_ms(10);
         rounds = rounds + 1;
         left = _regression_reap_ended();
     }
@@ -773,7 +774,7 @@ fn _regression_wait_deadline(pid, stbuf, timeout_ms): i64 {
         var w = sys_waitpid(pid, stbuf, 1);
         if (w == pid) { return 1; }
         if (w < 0) { _regression_kill_tree(pid, stbuf); return 0 - 1; }
-        syscall(7, 0, 0, slice);
+        sleep_ms(slice);
         waited = waited + slice;
         if (waited >= 50) { slice = 10; }
         if (waited >= 2000) { slice = 50; }
@@ -800,13 +801,79 @@ fn _regression_wait_deadline(pid, stbuf, timeout_ms): i64 {
 # poll(2) one fd. `events` is POLLIN (1) or POLLOUT (4). >0 ready (POLLHUP/POLLERR come back
 # whether or not you asked, which is what ends a drain when the child exits), 0 timed out,
 # <0 syscall error. syscall 7 is translated by the backend (Darwin poll, aarch64 ppoll).
+# Windows has no poll(2) for a pipe — no PE route takes syscall 7, which answered -38 there, and
+# both pumps read that as "no progress": a timed read returned 0 with bytes in the pipe. POLLIN
+# waits in `_regression_peek_wait`; POLLOUT has no Windows peer (a timed write is refused before it
+# gets here — `regression_pipe_write_all`). CHANGELOG [6.7.20]
+# A timeout over INT_MAX waits INT_MAX ms (~24.8 days), the clamp fd_wait_ready and sleep_ms make:
+# poll(2) takes a C int, so on x86_64 Linux and macOS 2^32 + 300 waited 300 ms and 2^31 for ever
+# (a negative int is no limit; aarch64 Linux's ppoll route carried the whole value). CHANGELOG [6.7.20]
 fn _regression_poll_fd(fd, events, timeout_ms): i64 {
+    var ms = timeout_ms;
+    if (ms > 0x7FFFFFFF) { ms = 0x7FFFFFFF; }
+    #ifdef CYRIUS_TARGET_WIN
+    if (events == 1) { return _regression_peek_wait(fd, ms); }
+    return 0 - 38;
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
     var pfd[8];
     store32(&pfd,     fd);
     store16(&pfd + 4, events);
     store16(&pfd + 6, 0);
-    return syscall(7, &pfd, 1, timeout_ms);
+    return syscall(7, &pfd, 1, ms);
+    #endif
 }
+
+#ifdef CYRIUS_TARGET_WIN
+# kernel32!PeekNamedPipe and kernel32!GetStdHandle, resolved once: no PE reroute takes either, so
+# they are found through GetModuleHandleA / GetProcAddress (0xF013 / 0xF014) and called with
+# callptr — lib/process_win.cyr's `_win_sysdir` shape. CHANGELOG [6.7.20]
+var _regression_peek_p = 0;
+var _regression_gsh_p = 0;
+
+# kernel32!<name>'s address, or 0 when it cannot be found.
+fn _regression_k32(name): i64 {
+    var k32 = syscall(0xF013, "kernel32.dll");                   # GetModuleHandleA
+    if (k32 == 0) { return 0; }
+    return syscall(0xF014, k32, name);                           # GetProcAddress
+}
+
+# The bytes waiting in the pipe `fd` (a pipe handle, or 0 / 1 / 2 for that std handle), or -1
+# when PeekNamedPipe fails: the writer has closed a drained pipe (ERROR_BROKEN_PIPE), or `fd`
+# is no pipe. PeekNamedPipe works on an anonymous pipe and never blocks.
+fn _regression_peek_avail(fd): i64 {
+    if (_regression_peek_p == 0) { _regression_peek_p = _regression_k32("PeekNamedPipe"); }
+    if (_regression_peek_p == 0) { return 0 - 1; }
+    var h = fd;
+    if (fd <= 2) {
+        if (_regression_gsh_p == 0) { _regression_gsh_p = _regression_k32("GetStdHandle"); }
+        if (_regression_gsh_p == 0) { return 0 - 1; }
+        h = callptr(_regression_gsh_p, 0 - 10 - fd);             # STD_INPUT_HANDLE is -10
+    }
+    var avail = 0;                                               # DWORD lpTotalBytesAvail
+    if ((callptr(_regression_peek_p, h, 0, 0, 0, &avail, 0) & 0xFFFFFFFF) == 0) { return 0 - 1; }
+    return avail & 0xFFFFFFFF;
+}
+
+# poll(2)'s POLLIN for a Windows pipe: peek, and Sleep in slices of at most 10 ms, until bytes
+# wait or `timeout_ms` has passed on the monotonic clock. >0 ready — bytes wait, or the peek
+# failed (the writer is gone, or `fd` is no pipe), so the read that follows answers the end or
+# the error, as POLLHUP / POLLERR do on POSIX; 0 timed out; -9 for an fd that is no descriptor
+# (`_win_fd_aliases`, 6.7.16). A console or a socket is no pipe: it reads as it would with no
+# timeout. CHANGELOG [6.7.20]
+fn _regression_peek_wait(fd, timeout_ms): i64 {
+    if (fd < 0) { return 0 - 9; }
+    if (_win_fd_aliases(fd) == 1) { return 0 - 9; }
+    var dl = clock_now_ms() + timeout_ms;
+    while (_regression_peek_avail(fd) == 0) {
+        var left = dl - clock_now_ms();
+        if (left <= 0) { return 0; }
+        if (left > 10) { left = 10; }
+        sleep_ms(left);
+    }
+    return 1;
+}
+#endif
 
 # Write all `n` bytes of `buf` to `fd`, waiting at most `timeout_ms` for the child to make
 # room each time. Returns the bytes actually written — short means the child stopped
@@ -825,7 +892,23 @@ fn _regression_poll_fd(fd, events, timeout_ms): i64 {
 # write(2) raises SIGPIPE, whose default action kills the CALLER — the check driver died with
 # 141 mid-run, every driver row after it left without a verdict. So the write runs with
 # SIGPIPE ignored, where the same write answers EPIPE (a short count, as above). CHANGELOG [6.7.15]
+#
+# ⛔ Windows: a TIMED write (`timeout_ms > 0`) is REFUSED BY NAME — it writes nothing, returns 0
+# and prints one stderr line; `timeout_ms = 0` writes everything, as everywhere. Windows has no
+# primitive that answers "room in an anonymous pipe" (poll(2) does not exist; PIPE_NOWAIT on a
+# CreatePipe write handle is accepted by wine but refused by real Windows, where the next write
+# then blocks — measured on cass), so a bounded write cannot be kept, and the contract is that
+# the pump never blocks past its timeout. Until 6.7.20 the write called a poll that answered -38
+# and returned 0 without writing, silently. The user's D8, 6.7.20. CHANGELOG [6.7.20]
 fn regression_pipe_write_all(fd, buf, n, timeout_ms): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (timeout_ms > 0) {
+        var e = "regression: regression_pipe_write_all: a timed write is not available on a Windows pipe " +
+            "(timeout_ms > 0) — nothing was written; timeout_ms = 0 writes everything\n";
+        sys_write(2, e, strlen(e));
+        return 0;
+    }
+    #endif
     var held = _regression_sigpipe_hold();
     var written = _regression_pipe_write_loop(fd, buf, n, timeout_ms);
     _regression_sigpipe_release(held);
@@ -871,9 +954,11 @@ fn _regression_sigpipe_release(held): i64 {
     return 0;
 }
 
+# The unbounded path's chunk is at most 1 GiB (lib/io.cyr _io_rw_chunk): all `n` in one write was
+# a request Darwin refuses over INT_MAX (-EINVAL, 0 written). CHANGELOG [6.7.19]
 fn _regression_pipe_write_loop(fd, buf, n, timeout_ms): i64 {
     var written = 0;
-    var chunk_cap = n;
+    var chunk_cap = _io_rw_chunk(n);
     if (timeout_ms > 0) { chunk_cap = 4096; }   # PIPE_BUF — what POLLOUT actually promises
     while (written < n) {
         if (timeout_ms > 0) {
@@ -889,7 +974,8 @@ fn _regression_pipe_write_loop(fd, buf, n, timeout_ms): i64 {
 }
 
 # Drain `fd` into `buf` (at most `cap`), waiting at most `timeout_ms` for each next chunk.
-# Returns the bytes read.
+# Returns the bytes read. Each read asks for at most 1 GiB (lib/io.cyr _io_rw_chunk): a `cap` over
+# INT_MAX was one request Darwin refuses, and the drain read nothing. CHANGELOG [6.7.19]
 fn regression_pipe_read_all(fd, buf, cap, timeout_ms): i64 {
     var total = 0;
     var rgo = 1;
@@ -898,7 +984,7 @@ fn regression_pipe_read_all(fd, buf, cap, timeout_ms): i64 {
             if (_regression_poll_fd(fd, 1, timeout_ms) <= 0) { rgo = 0; }
         }
         if (rgo == 1) {
-            var n = sys_read(fd, buf + total, cap - total);
+            var n = sys_read(fd, buf + total, _io_rw_chunk(cap - total));
             if (n <= 0) { rgo = 0; }
             else {
                 total = total + n;
@@ -923,7 +1009,15 @@ fn regression_pipe_to_bin_capture(bin_path, src_path, out_path, envp): i64 {
 
     var out_fd = 0 - 1;
     if (out_path == 0) {
+        # ⛔ CYRIUS-2026-0056: no /dev/null on Windows, where it is the DRIVE-RELATIVE C:\dev\null any
+        # local user may create — this opened another user's file for writing, and only then did the
+        # fork answer -38. -2 there, what that open answers with no C:\dev\null, so the verb answers
+        # -1 as it always did (PE has no fork). regression_exec_in_dir3 the same. CHANGELOG [6.7.20]
+        #ifdef CYRIUS_TARGET_WIN
+        out_fd = 0 - 2;
+        #else
         out_fd = sys_open("/dev/null", 1, 0);
+        #endif
     } else {
         # The per-target bits: Linux's 577 is O_WRONLY|O_ASYNC|O_CREAT on Darwin. CHANGELOG [6.7.16]
         out_fd = sys_open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 420);
@@ -1101,7 +1195,7 @@ fn _regression_capture_refused(name, err, taken): i64 {
 # ⛔ Until 6.7.16 the name was unlinked only after the child was reaped and the file read back BY
 # NAME: a process SIGKILLed mid-capture left `<base>/audit_x[ca]_<pid>[.N]` for ever, since O_EXCL
 # makes a later process with that pid skip the name instead of reusing it. CHANGELOG [6.7.16]
-# Windows: nothing is created — PE has no fork (sys_fork is the documented -1), so no capture can
+# Windows: nothing is created — PE has no fork (sys_fork is the documented -38), so no capture can
 # run there, and "/tmp" would be a drive-relative rooted path (C:\tmp) another user can create.
 fn _regression_capture_open(prefix): i64 {
     #ifdef CYRIUS_TARGET_WIN
@@ -1130,12 +1224,14 @@ fn _regression_capture_open(prefix): i64 {
 # Read a capture back from the parent's own fd (`_regression_capture_open`) into `buf[0..buflen)`
 # and close it. The child wrote through a dup of it, so the shared offset sits at the end: seek to
 # 0 first. Returns the bytes read; 0 when the seek or a read fails (the verbs' "0 on failure").
+# Each read asks for at most 1 GiB (lib/io.cyr _io_rw_chunk; over INT_MAX Darwin refused the one
+# request, so the verbs answered 0). CHANGELOG [6.7.19]
 fn _regression_capture_read(fd, buf, buflen): i64 {
     var total = 0;
     var go = 1;
     if (xlseek(fd, 0, 0) != 0) { go = 0; }
     while (go == 1 && total < buflen) {
-        var n = sys_read(fd, buf + total, buflen - total);
+        var n = sys_read(fd, buf + total, _io_rw_chunk(buflen - total));
         if (n < 0) { total = 0; go = 0; }
         if (n == 0) { go = 0; }
         if (n > 0) { total = total + n; }
@@ -1333,27 +1429,17 @@ fn regression_exec_with_arg_capture_both_status(bin_path, arg, buf, buflen, envp
 # with subtly different blocking-mode restore behavior.
 # Both now compose on the stdlib primitive (sandhi's
 # switchover is sandhi-side per ADR 0001).
+# The socket is lib/net.cyr's tcp_socket() and sock_close() on EVERY target: a raw socket()
+# (syscall 41) is SYS_SLEEP_MS on agnos (whose arm has used tcp_socket since v6.2.7) and has no
+# PE route, so on Windows it answered -38 and the probe said 0 for every port; and a SOCKET
+# there is closed by closesocket, never sys_close. CHANGELOG [6.7.20]
 fn regression_network_probe(addr_ipv4, port, timeout_ms): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    # AGNOS: raw syscall(41) is SYS_SLEEP_MS (mis-dispatch). Use the portable
-    # net.cyr socket adapter (tcp_socket reserves a conn slot, net_connect_nb is
-    # agnos-guarded to the blocking #47 connect). v6.2.7.
-    var sr_tag, sr = tcp_socket();
+    var sr_tag, fd = tcp_socket();
     if (is_err_result(sr_tag) == 1) { return 0; }
-    var afd = sr;
-    var arc = net_connect_nb(afd, addr_ipv4, port, timeout_ms);
-    sock_close(afd);
-    if (arc == 0) { return 1; }
-    return 0;
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    var fd = syscall(41, 2, 1, 0);                          # socket(AF_INET, SOCK_STREAM)
-    if (fd < 0) { return 0; }
     var rc = net_connect_nb(fd, addr_ipv4, port, timeout_ms);
-    sys_close(fd);
+    sock_close(fd);
     if (rc == 0) { return 1; }
     return 0;
-    #endif
 }
 
 # ── SSH cluster ───────────────────────────
@@ -1527,7 +1613,7 @@ fn regression_ssh_remote_exec_capture(target, command, out_path, envp): i64 {
 # after `scp` since the kernel rejects unsigned new files on
 # Apple Silicon, and `scp -p` doesn't always preserve the +x
 # bit). Returns the chained exit code; the `2>/dev/null`
-# swallows codesign's "not yet signed" pre-warning.
+# swallows codesign's "not yet signed" pre-warning.  #skip-lint: codesign's own words, not a deferral
 fn regression_codesign_remote(target, remote_path, envp): i64 {
     var sb = str_builder_new();
     str_builder_add_cstr(sb, "chmod +x ");
@@ -1556,7 +1642,12 @@ fn regression_codesign_remote(target, remote_path, envp): i64 {
 fn regression_exec_in_dir3(work_dir, bin_path, arg1, arg2, arg3, out_path, envp): i64 {
     var out_fd = 0 - 1;
     if (out_path == 0) {
+        # Never C:\dev\null on Windows: regression_pipe_to_bin_capture's note. CHANGELOG [6.7.20]
+        #ifdef CYRIUS_TARGET_WIN
+        out_fd = 0 - 2;
+        #else
         out_fd = sys_open("/dev/null", 1, 0);
+        #endif
     } else {
         # The per-target bits: Linux's 577 is O_WRONLY|O_ASYNC|O_CREAT on Darwin. CHANGELOG [6.7.16]
         out_fd = sys_open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 420);

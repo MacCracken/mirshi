@@ -20,7 +20,7 @@
 #   statfs#103(path, len, buf)   EMULATE: Linux statfs / fstatfs, packed to the kernel's 4 x u64.
 #   mountlist#104(buf, max)      EMULATE: one mount, "/" (ext2). The host's mount table is never read.
 #   spawn_limits#107(mem, cpu)   EMULATE -1, the kernel's "not supported" answer, until the process band
-#                                enforces the caps (roadmap 1.13.2).
+#                                enforces the caps (roadmap 1.14.1).
 #   fsync#115(fd)                -1 for fd outside [0, 32), else renumbered to Linux fsync (74) and
 #                                EXECUTED in the child; its errors map to -1.
 # ============================================================================

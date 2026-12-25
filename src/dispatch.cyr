@@ -55,12 +55,18 @@ fn translate_dispatch(pid, regs): i64 {
     if (nr == 99) { return _do_proclist(pid, regs); }          # proclist -> records / -1
     if (nr == 103) { return _do_statfs(pid, regs); }           # statfs -> 0 / -1
     if (nr == 104) { return _do_mountlist(pid, regs); }        # mountlist -> 1 / -1
-    if (nr == 107) { return _net_emu(pid, regs, 0 - 1); }      # spawn_limits -> -1 (not supported yet: 1.13.2)
+    if (nr == 107) { return _net_emu(pid, regs, 0 - 1); }      # spawn_limits -> -1 (not supported yet: roadmap 1.14.1)
     if (nr == 115) { return _do_fsync(pid, regs); }            # fsync -> Linux fsync (74) in the child / -1
 
     # 1.13.1 — the working directory (src/band_cwd.cyr). ⚠ Linux #112 / #113 are setsid / setreuid.
     if (nr == 112) { return _do_chdir(pid, regs); }            # chdir -> 0 / -1
     if (nr == 113) { return _do_getcwd(pid, regs); }           # getcwd -> length / -1
+
+    # power_source#114 (1.14.0, agnos 1.57.18) -> 0, the kernel's "cannot say": mirshi asks the host nothing
+    # about its power. Never -1: that is what a kernel before 1.57.18 answers, and the cyrius stdlib (6.7.22 on)
+    # asks #114 once per process to learn whether #112, #113, #115, the timed #21 and the timed #47 are there.
+    # ⚠ Linux #114 is setregid.
+    if (nr == 114) { return _net_emu(pid, regs, 0); }
 
     # uptime_ms#40 -> supervisor-emulate. The monotonic clock is shared across the
     # host kernel, so read it in the supervisor (no child buffer needed), convert
@@ -123,12 +129,12 @@ fn translate_dispatch(pid, regs): i64 {
     if (nr == 22) { return _do_timerfd_create(pid, regs); }
     if (nr == 23) { return _do_timerfd_settime(pid, regs); }
 
-    # epoll#19/#20 -> a supervisor-emulated instance holding up to 8 watched RAW agnos ids; epoll_wait#21
-    # (BITE 5) resolves them fresh. epoll_create#19 (no args) / epoll_ctl#20(epfd, op, fd).
+    # epoll#19/#20 -> a supervisor-emulated instance holding up to EPOLL_WATCH_MAX targets; epoll_wait#21
+    # resolves them at wait time. epoll_create#19 (no args) / epoll_ctl#20(epfd, op, target[, events]).
     if (nr == 19) { return _do_epoll_create(pid, regs); }
     if (nr == 20) { return _do_epoll_ctl(pid, regs); }
-    # epoll_wait#21 -> the heterogeneous bounded-yield readiness pass (ppoll sockets + mask-test signalfds
-    # + clock-test timerfds, merge, write packed 12 B events). Never parks (single-threaded supervisor).
+    # epoll_wait#21 -> the readiness pass (ppoll sockets + mask-test signalfds + clock-test timerfds, merge,
+    # write packed 12 B events). A timed wait that finds nothing is STRAT_HELD: the loop repeats the pass.
     if (nr == 21) { return _do_epoll_wait(pid, regs); }
 
     # --- M2 filesystem: path-bearing calls stage their explicit-length agnos
@@ -248,8 +254,8 @@ fn translate_dispatch(pid, regs): i64 {
     # two i32 host fds into the agnos {u64 read; u64 write} at fds_ptr. Handled here (NOT via
     # agnos_to_linux_nr, which stays -1 for #25) because it needs arg synthesis + an output repack,
     # like stat#33/getdents#29. Not path-confined (no path), so it runs the same under --root. The
-    # only child-seccomp-bound delta in v1.7.0 (pipe2=293). Every agnos pipe use is intra-process
-    # (agnos has no fork; spawn#3 passes no fds), so a real child pipe is correct — see ADR 0015.
+    # only child-seccomp-bound delta in v1.7.0 (pipe2=293). The ends are real fds of the child, so a
+    # process it spawns inherits them (_inh_collect, 1.13.1) — see ADR 0015 and its amendment.
     if (nr == 25) {
         _m2_init();                               # ensure the repack buffers exist
         var fdsp = decode_arg(regs, 0);           # the agnos 16 B fds out-buffer

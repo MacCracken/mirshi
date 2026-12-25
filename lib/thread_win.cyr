@@ -4,11 +4,12 @@
 #
 # Win32 has no clone/futex; this maps the cyrius thread surface onto kernel32
 # (the PE-internal 0xF00N reroutes — see backend/pe/emit.cyr + backend/x86/emit.cyr):
-#   thread_create → CreateThread (0xF007). The cyrius thread-body fn is a valid
-#     MS-x64 ThreadProc directly — PE arg0 == RCX == lpParameter — so NO trampoline.
+#   thread_create → CreateThread (0xF007) on `_thr_win_entry`, which runs the body and then gives the
+#     thread's slot block back. A cyrius fn is a valid MS-x64 ThreadProc as it stands — PE arg0 ==
+#     RCX == lpParameter — so the entry is plain cyrius, not asm. CHANGELOG [6.7.22]
 #   thread_join   → WaitForSingleObject(INFINITE) (0xF001) + CloseHandle (syscall 3).
-#   mutex_*       → SRWLOCK: InitializeSRWLock (0xF008) / AcquireSRWLockExclusive
-#     (0xF009) / ReleaseSRWLockExclusive (0xF00A) — an 8-byte in-place lock cell.
+#   mutex_*       → lib/sync.cyr's Windows arm (lib/sync_windows.cyr): the 3-state 8-byte cell
+#     parked on kernelbase's WaitOnAddress (6.7.21; an SRWLOCK through 6.7.20).
 #   chan_*        → a SRWLOCK-protected FIFO ring whose waiters block on an I/O
 #     completion port (6.6.16): recv blocks while empty and send while full, as on
 #     Linux (CHAN_BLOCKING = 1). See the channel section below.
@@ -21,10 +22,14 @@
 # The public surface MUST match lib/thread.cyr's so consumers stay
 # target-agnostic: thread_create / thread_join / gettid / mutex_new /
 # mutex_lock / mutex_unlock / chan_new / chan_send / chan_recv /
-# chan_close / chan_try_recv.
+# chan_close / chan_try_recv / chan_try_send / chan_free.
 #
 # >>> include "lib/fnptr.cyr"
 include "lib/fnptr.cyr"
+# The thread's slot block: _tlocal_pool_take / _give, _tlocal_win_index and its sizes. CHANGELOG [6.7.22]
+include "lib/thread_local.cyr"
+# The channel's one block (chan_new / chan_free). CHANGELOG [6.7.22]
+include "lib/freelist.cyr"
 
 # v6.5.44 — THREADS_CONCURRENT: does thread_create actually produce a SECOND thread?
 # 1 = the body runs concurrently with the caller; 0 = it runs INLINE at create (serial peer).
@@ -37,24 +42,46 @@ include "lib/fnptr.cyr"
 # asserted here (CHANGELOG [6.6.16]).
 var THREADS_CONCURRENT = 1;   # REAL CreateThread threads (v6.0.61)
 
-# Create a real OS thread: CreateThread(NULL, 0, fp, arg, 0, NULL). fp is the
-# cyrius thread-body fn pointer (&body) — a single-i64-param fn returning i64,
-# which compiled for PE is already a valid MS-x64 ThreadProc (lpParameter arrives
-# in RCX = the cyrius arg0 register). Returns the OS thread HANDLE (0 on failure),
-# matching thread.cyr's "pointer or 0" contract. The 6 CreateThread params are
+# The ThreadProc: a single-i64-param fn returning i64, which compiled for PE is already a valid MS-x64
+# one (lpParameter arrives in RCX = the cyrius arg0 register). `rec` is the thread's slot block from
+# thread_create, the body and its argument in the two words past the slots. Nothing ran at a thread's
+# exit before, so the block it had taken on its first slot access was never used again.
+# ⛔ THE INDEX IS CLEARED BEFORE THE BLOCK IS GIVEN BACK: from the give on, its slots are another
+# thread's. The body's result stays the thread's exit code. CHANGELOG [6.7.22]
+fn _thr_win_entry(rec): i64 {
+    var idx = _tlocal_win_index();
+    syscall(61454, idx, rec);       # TlsSetValue
+    var r = fncall1(load64(rec + _TLOCAL_WIN_NB), load64(rec + _TLOCAL_WIN_NB + 8));
+    syscall(61454, idx, 0);
+    _tlocal_pool_give(rec);
+    return r;
+}
+
+# Create a real OS thread running fn(arg): CreateThread(NULL, 0, _thr_win_entry, rec, 0, NULL).
+# Returns the OS thread HANDLE (0 on failure, or when the thread's slot block is refused), matching
+# thread.cyr's "pointer or 0" contract. The 6 CreateThread params are
 # packed into a struct + passed by address (the 0xF007 reroute reads them).
+# The struct is a 48-byte STACK block: the reroute loads all six fields into registers and stack
+# arguments before CreateThread runs, so nothing reads it after the call. It was alloc(48), never
+# freed: 48 B of bump heap per thread start, the one heap block a thread start still took after
+# the rest of a live thread's memory moved off the heap alloc_reset() rewinds. CHANGELOG [6.7.19]
 fn thread_create(fp, arg): i64 {
     alloc_init();
     _threads_active = 1;   # v6.3.17 PF-02: arm the shared-heap lock before CreateThread
-    var a = alloc(48);
-    if (a == 0) { return 0; }
-    store64(a,      0);    # lpThreadAttributes = NULL
-    store64(a + 8,  0);    # dwStackSize = 0 (default)
-    store64(a + 16, fp);   # lpStartAddress = the cyrius body
-    store64(a + 24, arg);  # lpParameter
-    store64(a + 32, 0);    # dwCreationFlags = 0 (run immediately)
-    store64(a + 40, 0);    # lpThreadId = NULL
-    return syscall(61447, a);   # CreateThread → HANDLE in rax
+    var rec = _tlocal_pool_take(&_tlocal_win_pool, _TLOCAL_WIN_REC);
+    if (rec == 0) { return 0; }
+    store64(rec + _TLOCAL_WIN_NB, fp);
+    store64(rec + _TLOCAL_WIN_NB + 8, arg);
+    var a[48];
+    store64(&a,      0);    # lpThreadAttributes = NULL
+    store64(&a + 8,  0);    # dwStackSize = 0 (default)
+    store64(&a + 16, &_thr_win_entry);   # lpStartAddress
+    store64(&a + 24, rec);  # lpParameter
+    store64(&a + 32, 0);    # dwCreationFlags = 0 (run immediately)
+    store64(&a + 40, 0);    # lpThreadId = NULL
+    var h = syscall(61447, &a);   # CreateThread → HANDLE in rax
+    if (h == 0) { _tlocal_pool_give(rec); }
+    return h;
 }
 
 # Join: WaitForSingleObject(handle, INFINITE) then CloseHandle. Mirrors
@@ -97,12 +124,12 @@ fn thread_is_done(t): i64 {
 # Current thread id — the real Win32 GetCurrentThreadId (0xF00B reroute).
 fn gettid(): i64 { return syscall(61451); }
 
-# Mutex (MUTEX_SIZE + mutex_new/lock/unlock) now comes from lib/sync.cyr →
-# lib/sync_windows.cyr, which is this same in-place SRWLOCK cell (InitializeSRWLock
-# 0xF008 / AcquireSRWLockExclusive 0xF009 / ReleaseSRWLockExclusive 0xF00A). Moved
-# to the single owner in v6.3.44 (issue 2026-07-03-duplicate-mutex-fns-thread-vs-
-# sync-stdlib); thread.cyr includes sync.cyr at its top before routing here. The
-# channel below uses mutex_* unchanged.
+# Mutex (MUTEX_SIZE + mutex_new/lock/trylock/timedlock/unlock) comes from lib/sync.cyr →
+# lib/sync_windows.cyr: the 3-state cell parked on WaitOnAddress since 6.7.21 (it was an
+# in-place SRWLOCK, which cannot wait with a deadline). Moved to the single owner in v6.3.44
+# (issue 2026-07-03-duplicate-mutex-fns-thread-vs-sync-stdlib); thread.cyr includes sync.cyr at
+# its top before routing here. The channel below never calls mutex_*: its lock is its own inline
+# SRWLOCK (0xF008 / 0xF009 / 0xF00A). CHANGELOG [6.7.21]
 
 # Channel — the same 56-byte header as lib/thread.cyr:
 #   { buf@0, cap@8, head@16, tail@24, count@32, lock@40 (an inline SRWLOCK), closed@48 }
@@ -294,14 +321,23 @@ fn _chan_take(ch): i64 {
     return v;
 }
 
-# Create a channel with capacity `cap` (its waiter queues sit after the ring's `cap` slots);
-# 0 if an allocation fails.
+const _CHAN_HDR = 64;                     # the 56-byte header, 16-aligned: the ring starts here
+const _CHAN_CAP_MAX = 0xFFFFFFFFFFFFFF;   # past it the block's size would wrap
+
+# Create a channel with capacity `cap` (its waiter queues sit after the ring's `cap` slots).
+# 0 when its block is refused, or for a negative `cap`. One block from lib/freelist.cyr, never
+# alloc(): the header with its inline lock, the ring and the queues. chan_free gives it back, and
+# neither alloc_reset() nor an alloc_pop() takes it from the threads waiting on it. The block may hold
+# an earlier owner's bytes, so every word but the ring's slots is written here. ALLOC_MAX still
+# bounds it. CHANGELOG [6.7.22]
 fn chan_new(cap): i64 {
     alloc_init();
-    var ch = alloc(56);
+    if (cap < 0 || cap > _CHAN_CAP_MAX) { return 0; }
+    var n = _CHAN_HDR + cap * 8 + 32;
+    if (n > ALLOC_MAX) { return 0; }
+    var ch = fl_alloc(n);
     if (ch == 0) { return 0; }
-    var buf = alloc(cap * 8 + 32);
-    if (buf == 0) { return 0; }
+    var buf = ch + _CHAN_HDR;
     store64(ch, buf);          # buf
     store64(ch + 8, cap);      # cap
     store64(ch + 16, 0);       # head
@@ -425,5 +461,15 @@ fn chan_close(ch): i64 {
         syscall(61450, ch + 40);
         if (p != 0) { _chan_post(p); }
     }
+    return 0;
+}
+
+# Release a channel that no thread is using: its header, ring, wait block and mutex are one freelist
+# block. Returns 0, and 0 for a null channel (a5). What is still queued is dropped, not freed. ⛔ Every
+# thread that could still touch `ch` must be done with it, the ones chan_close woke included: join
+# them first. A send, a receive or a close on a freed channel is a use after free. CHANGELOG [6.7.22]
+# An SRWLOCK needs no teardown, and the wait ports are the process's pool's, never a channel's.
+fn chan_free(ch): i64 {
+    if (ch != 0) { fl_free(ch); }
     return 0;
 }

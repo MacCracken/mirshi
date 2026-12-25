@@ -2,8 +2,9 @@
 # Usage: include "lib/mmap.cyr"
 # Includes nothing: it issues SYS_MMAP / SYS_MUNMAP as raw syscall() numbers, so it compiles
 # alone on every target. Its PROT_* / MAP_* values agree with the syscall peers' MmapConst in
-# EITHER include order (v6.5.15 — see below); dynlib, fdlopen and thread include this file
-# themselves, so the caller no longer controls the order and must not need to.
+# EITHER include order (v6.5.15 — see below); dynlib, fdlopen, thread, io, args (its Linux arm),
+# args_win, thread_local and regex (6.7.19) include this file themselves, so the caller no longer
+# controls the order and must not need to.
 #
 # Wraps SYS_MMAP (9) and SYS_MUNMAP (11) for:
 # - Dynamic library loading (dynlib.cyr)

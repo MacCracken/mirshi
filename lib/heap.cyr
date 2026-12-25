@@ -1,0 +1,585 @@
+# heap.cyr — binary heap / priority queue (6.7.21's D2)
+# Usage: include "lib/heap.cyr"
+#
+# One binary heap, two element kinds, one header:
+#   - a WORD heap (heap_new_a / heap_new): 8-byte elements, and cmp(ctx, x, y) gets the two words;
+#   - a SIZED heap (heap_new_sized_a / heap_new_sized): esize-byte elements (any esize >= 1),
+#     copied in and out, and cmp(ctx, pa, pb) gets pointers to the two elements.
+# The element that orders FIRST is at the root and pops first (min-first), so draining a heap
+# gives vec_sort_by's ascending order. cmp(ctx, a, b) is negative when a orders first, 0 on a tie,
+# positive after, and only its sign is read; it must be a total preorder. A word heap made with
+# cmp == 0 orders its words as signed i64 (the compare inline, no call): the same layout as a
+# comparator answering the signed order.
+#
+# THE ALGORITHM IS THE CONTRACT: Rust std's BinaryHeap. Index 0 is the root, (i - 1) / 2 the
+# parent, 2i + 1 and 2i + 2 the children; the element being moved sits in a hole and the others
+# shift past it. Every comparison asks whether one element orders STRICTLY before another,
+# cmp(p, q) < 0:
+#   push         (sift_up) x rises past each parent it orders strictly before;
+#   pop          (sift_down_to_bottom, then sift_up) the root's hole runs to a leaf, each step
+#                taking the right child unless the left orders strictly before it (a lone left
+#                child at the end is taken too); the old last element then rises from there;
+#   replace_top  (PeekMut's drop, sift_down(0)) x sinks below the chosen child only while that
+#                child orders strictly before it;
+#   from_array   (From<Vec<T>>, rebuild) the same sink for i = n/2 - 1 down to 0.
+# So after the same calls the backing array (heap_data) is Rust's, element for element: a port
+# passes cmp(ctx, a, b) = Ord::cmp(b, a) (Rust's heap is a max-heap). Pushing a heap's array in
+# index order into an empty heap rebuilds that array (serde's BinaryHeap reader does that).
+#
+# ALLOCATION: the Allocator given at creation serves every block. A refusal is a return value,
+# never an abort: a constructor returns 0, heap_push / heap_push_at / heap_reserve return -1
+# with the heap unchanged, and a size past HEAP_BYTES_MAX is refused the same way. pop, peek,
+# replace_top and clear never allocate (the sifted element of a sized heap is held in a hole
+# allocated with the header). Growth doubles (max(2 * cap, len + extra, 8)) and gives the
+# outgrown buffer back: on the bump allocator (default_alloc(), bump_allocator()) through
+# realloc_via, which extends the top block where it stands; through any other Allocator a new
+# block, the copy, and free_via of the old one unless it returned the same pointer.
+# (proposals/archived/2026-12-02-stdlib-binary-heap.md) CHANGELOG [6.7.21]
+#
+# THE BACKING ARRAY IS A VIEW: element i is at heap_data(h) + i * heap_esize(h), in the order
+# above, for i < heap_len(h); read-only by contract and valid until the next push or reserve.
+# The header's first 16 bytes are (data, len), the slice and vec prefix.
+# Not thread-safe, like vec. The word ops (heap_push, heap_pop, heap_peek, heap_replace_top)
+# take a word heap and the pointer ops (heap_push_at, heap_pop_into, heap_peek_at,
+# heap_replace_top_at) a sized one; a mismatch is not checked.
+#
+# Header (64 + esize bytes):
+#   +0 data  +8 len  +16 cap  +24 esize  +32 cmp  +40 ctx  +48 allocator  +56 word (1: cmp gets
+#   words)  +64 the hole (esize bytes)
+#
+# >>> include "lib/heap.cyr"
+# >>> var h = heap_new(0, 0);
+# >>> heap_push(h, 30); heap_push(h, 10); heap_push(h, 20);
+# >>> var r = heap_pop(h);
+# === 10
+include "lib/alloc.cyr"
+include "lib/fnptr.cyr"
+
+# Past this many bytes of elements a growth (or an element size) is refused, never an abort.
+# 1 TiB. A var, so a test can lower it.
+var HEAP_BYTES_MAX = 0x10000000000;
+
+# Make a header: esize-byte elements, `word` 1 when cmp gets words. 0 when the allocator is 0,
+# esize is not positive or past HEAP_BYTES_MAX, a sized heap has no comparator, or the
+# allocator refuses.
+fn _bh_make(a, esize, word, cmp, ctx): i64 {
+    if (a == 0) { return 0; }
+    if (esize <= 0) { return 0; }
+    if (esize > HEAP_BYTES_MAX) { return 0; }
+    if (word == 0) {
+        if (cmp == 0) { return 0; }
+    }
+    var h = alloc_via(a, 64 + esize);
+    if (h == 0) { return 0; }
+    store64(h, 0);
+    store64(h + 8, 0);
+    store64(h + 16, 0);
+    store64(h + 24, esize);
+    store64(h + 32, cmp);
+    store64(h + 40, ctx);
+    store64(h + 48, a);
+    store64(h + 56, word);
+    return h;
+}
+
+# A word heap (8-byte elements, cmp(ctx, x, y) gets the words; cmp 0: signed i64 order) whose
+# blocks come from Allocator `a`. No buffer until the first push. 0 when refused.
+fn heap_new_a(a, cmp, ctx): i64 {
+    return _bh_make(a, 8, 1, cmp, ctx);
+}
+
+# heap_new_a through default_alloc().
+fn heap_new(cmp, ctx): i64 {
+    return heap_new_a(default_alloc(), cmp, ctx);
+}
+
+# A sized heap of esize-byte elements (cmp(ctx, pa, pb) gets pointers; it may not be 0) whose
+# blocks come from Allocator `a`. No buffer until the first push. 0 when refused.
+fn heap_new_sized_a(a, esize, cmp, ctx): i64 {
+    return _bh_make(a, esize, 0, cmp, ctx);
+}
+
+# heap_new_sized_a through default_alloc().
+fn heap_new_sized(esize, cmp, ctx): i64 {
+    return heap_new_sized_a(default_alloc(), esize, cmp, ctx);
+}
+
+# Copy n bytes from s to d (non-overlapping): a word at a time when both are 8-aligned (one or two
+# words for 8- and 16-byte elements), else 4 bytes at a time when both are 4-aligned, then the
+# byte tail. Never a wider access than both pointers' alignment.
+fn _bh_cp(d, s, n): i64 {
+    if (((d | s) & 7) == 0) {
+        if (n == 8) { store64(d, load64(s)); return 0; }
+        if (n == 16) {
+            store64(d, load64(s));
+            store64(d + 8, load64(s + 8));
+            return 0;
+        }
+        var i = 0;
+        while (i + 8 <= n) {
+            store64(d + i, load64(s + i));
+            i = i + 8;
+        }
+        while (i < n) {
+            store8(d + i, load8(s + i));
+            i = i + 1;
+        }
+        return 0;
+    }
+    var j = 0;
+    if (((d | s) & 3) == 0) {
+        while (j + 4 <= n) {
+            store32(d + j, load32(s + j));
+            j = j + 4;
+        }
+    }
+    while (j < n) {
+        store8(d + j, load8(s + j));
+        j = j + 1;
+    }
+    return 0;
+}
+
+# Room for `extra` more elements: 0, or -1 with the heap unchanged when the size would pass
+# HEAP_BYTES_MAX or the allocator refuses. Growth: max(2 * cap, len + extra, 8) elements; the
+# outgrown buffer goes back to the allocator (bump: realloc_via, in place when it is the top
+# block; any other: alloc_via + the copy + free_via, unless it returned the same pointer).
+fn heap_reserve(h, extra): i64 {
+    var len = load64(h + 8);
+    var cap = load64(h + 16);
+    if (extra <= cap - len) { return 0; }
+    var es = load64(h + 24);
+    var most = HEAP_BYTES_MAX / es;
+    if (extra > most - len) { return 0 - 1; }
+    var ncap = cap * 2;
+    if (ncap < len + extra) { ncap = len + extra; }
+    if (ncap < 8) { ncap = 8; }
+    if (ncap > most) { ncap = most; }
+    var a = load64(h + 48);
+    var od = load64(h);
+    var nd = 0;
+    if (load64(a + 8) == &_bump_realloc) {
+        nd = realloc_via(a, od, cap * es, ncap * es);
+        if (nd == 0) { return 0 - 1; }
+    } else {
+        nd = alloc_via(a, ncap * es);
+        if (nd == 0) { return 0 - 1; }
+        if (od != 0) {
+            if (od != nd) {
+                _bh_cp(nd, od, len * es);
+                free_via(a, od);
+            }
+        }
+    }
+    store64(h, nd);
+    store64(h + 16, ncap);
+    return 0;
+}
+
+# ---- the word heap: cmp(ctx, x, y) gets the words ----
+
+# Rust sift_up(0, pos): x, in the hole at pos, rises past each parent it orders strictly before.
+fn _bh_up_w(d, pos, x, cmp, ctx): i64 {
+    while (pos > 0) {
+        var parent = (pos - 1) / 2;
+        var pv = load64(d + parent * 8);
+        if (fncall3(cmp, ctx, x, pv) >= 0) { break; }
+        store64(d + pos * 8, pv);
+        pos = parent;
+    }
+    store64(d + pos * 8, x);
+    return pos;
+}
+
+# _bh_up_w with cmp == 0: signed i64 order, the compare inline.
+fn _bh_up_wi(d, pos, x): i64 {
+    while (pos > 0) {
+        var parent = (pos - 1) / 2;
+        var pv = load64(d + parent * 8);
+        if (x >= pv) { break; }
+        store64(d + pos * 8, pv);
+        pos = parent;
+    }
+    store64(d + pos * 8, x);
+    return pos;
+}
+
+# Rust sift_down_range(pos, end): the element at pos sinks below the chosen child (the right one
+# unless the left orders strictly before it) only while that child orders strictly before it.
+fn _bh_down_w(d, pos, end, cmp, ctx): i64 {
+    var x = load64(d + pos * 8);
+    var child = 2 * pos + 1;
+    while (child < end - 1) {
+        var cv = load64(d + child * 8);
+        var rv = load64(d + child * 8 + 8);
+        if (fncall3(cmp, ctx, cv, rv) >= 0) {
+            child = child + 1;
+            cv = rv;
+        }
+        if (fncall3(cmp, ctx, cv, x) >= 0) {
+            store64(d + pos * 8, x);
+            return pos;
+        }
+        store64(d + pos * 8, cv);
+        pos = child;
+        child = 2 * pos + 1;
+    }
+    if (child == end - 1) {
+        var lv = load64(d + child * 8);
+        if (fncall3(cmp, ctx, lv, x) < 0) {
+            store64(d + pos * 8, lv);
+            pos = child;
+        }
+    }
+    store64(d + pos * 8, x);
+    return pos;
+}
+
+# _bh_down_w with cmp == 0: signed i64 order, the compare inline.
+fn _bh_down_wi(d, pos, end): i64 {
+    var x = load64(d + pos * 8);
+    var child = 2 * pos + 1;
+    while (child < end - 1) {
+        var cv = load64(d + child * 8);
+        var rv = load64(d + child * 8 + 8);
+        if (cv >= rv) {
+            child = child + 1;
+            cv = rv;
+        }
+        if (cv >= x) {
+            store64(d + pos * 8, x);
+            return pos;
+        }
+        store64(d + pos * 8, cv);
+        pos = child;
+        child = 2 * pos + 1;
+    }
+    if (child == end - 1) {
+        var lv = load64(d + child * 8);
+        if (lv < x) {
+            store64(d + pos * 8, lv);
+            pos = child;
+        }
+    }
+    store64(d + pos * 8, x);
+    return pos;
+}
+
+# Push word x onto word heap h: 0, or -1 with the heap unchanged when growth is refused.
+fn heap_push(h, x): i64 {
+    var pos = load64(h + 8);
+    if (pos == load64(h + 16)) {
+        if (heap_reserve(h, 1) < 0) { return 0 - 1; }
+    }
+    store64(h + 8, pos + 1);
+    var cmp = load64(h + 32);
+    if (cmp == 0) {
+        _bh_up_wi(load64(h), pos, x);
+        return 0;
+    }
+    _bh_up_w(load64(h), pos, x, cmp, load64(h + 40));
+    return 0;
+}
+
+# Rust pop's sift_down_to_bottom on words: the hole at the root runs to a leaf of d[0..len) along
+# the chosen children; answers the leaf's index.
+fn _bh_bottom_w(d, len, cmp, ctx): i64 {
+    var pos = 0;
+    var child = 1;
+    while (child < len - 1) {
+        var cv = load64(d + child * 8);
+        var rv = load64(d + child * 8 + 8);
+        if (fncall3(cmp, ctx, cv, rv) >= 0) {
+            child = child + 1;
+            cv = rv;
+        }
+        store64(d + pos * 8, cv);
+        pos = child;
+        child = 2 * pos + 1;
+    }
+    if (child == len - 1) {
+        store64(d + pos * 8, load64(d + child * 8));
+        pos = child;
+    }
+    return pos;
+}
+
+# _bh_bottom_w with cmp == 0: signed i64 order, the compare inline.
+fn _bh_bottom_wi(d, len): i64 {
+    var pos = 0;
+    var child = 1;
+    while (child < len - 1) {
+        var cv = load64(d + child * 8);
+        var rv = load64(d + child * 8 + 8);
+        if (cv >= rv) {
+            child = child + 1;
+            cv = rv;
+        }
+        store64(d + pos * 8, cv);
+        pos = child;
+        child = 2 * pos + 1;
+    }
+    if (child == len - 1) {
+        store64(d + pos * 8, load64(d + child * 8));
+        pos = child;
+    }
+    return pos;
+}
+
+# Pop word heap h: the element that orders first, or 0 when empty (a heap that stores 0 checks
+# heap_len first). Never allocates.
+fn heap_pop(h): i64 {
+    var len = load64(h + 8);
+    if (len == 0) { return 0; }
+    len = len - 1;
+    store64(h + 8, len);
+    var d = load64(h);
+    var last = load64(d + len * 8);
+    if (len == 0) { return last; }
+    var top = load64(d);
+    var cmp = load64(h + 32);
+    if (cmp == 0) {
+        _bh_up_wi(d, _bh_bottom_wi(d, len), last);
+        return top;
+    }
+    var ctx = load64(h + 40);
+    _bh_up_w(d, _bh_bottom_w(d, len, cmp, ctx), last, cmp, ctx);
+    return top;
+}
+
+# The first element of word heap h, or 0 when empty.
+fn heap_peek(h): i64 {
+    if (load64(h + 8) == 0) { return 0; }
+    return load64(load64(h));
+}
+
+# Replace the first element of word heap h with x (Rust's `*heap.peek_mut().unwrap() = x`) and
+# answer the old one. Empty: nothing changes, 0. Never allocates.
+fn heap_replace_top(h, x): i64 {
+    var len = load64(h + 8);
+    if (len == 0) { return 0; }
+    var d = load64(h);
+    var top = load64(d);
+    store64(d, x);
+    var cmp = load64(h + 32);
+    if (cmp == 0) {
+        _bh_down_wi(d, 0, len);
+        return top;
+    }
+    _bh_down_w(d, 0, len, cmp, load64(h + 40));
+    return top;
+}
+
+# ---- the sized heap: cmp(ctx, pa, pb) gets pointers; the moving element sits in the hole ----
+
+# Rust sift_up(0, pos): the element in the hole (h + 64) rises past each parent it orders
+# strictly before, then lands at its index, which is answered.
+fn _bh_up_s(h, d, es, pos, cmp, ctx): i64 {
+    var x = h + 64;
+    while (pos > 0) {
+        var parent = (pos - 1) / 2;
+        var pp = d + parent * es;
+        if (fncall3(cmp, ctx, x, pp) >= 0) { break; }
+        _bh_cp(d + pos * es, pp, es);
+        pos = parent;
+    }
+    _bh_cp(d + pos * es, x, es);
+    return pos;
+}
+
+# Rust sift_down_range(pos, end): the element in the hole, standing at pos, sinks below the
+# chosen child only while that child orders strictly before it; answers where it lands.
+fn _bh_down_s(h, d, es, pos, end, cmp, ctx): i64 {
+    var x = h + 64;
+    var child = 2 * pos + 1;
+    while (child < end - 1) {
+        var cp = d + child * es;
+        if (fncall3(cmp, ctx, cp, cp + es) >= 0) {
+            child = child + 1;
+            cp = cp + es;
+        }
+        if (fncall3(cmp, ctx, cp, x) >= 0) {
+            _bh_cp(d + pos * es, x, es);
+            return pos;
+        }
+        _bh_cp(d + pos * es, cp, es);
+        pos = child;
+        child = 2 * pos + 1;
+    }
+    if (child == end - 1) {
+        var lp = d + child * es;
+        if (fncall3(cmp, ctx, lp, x) < 0) {
+            _bh_cp(d + pos * es, lp, es);
+            pos = child;
+        }
+    }
+    _bh_cp(d + pos * es, x, es);
+    return pos;
+}
+
+# Rust pop's sift_down_to_bottom on a sized heap: the hole at the root runs to a leaf of
+# d[0..len) along the chosen children; answers the leaf's index.
+fn _bh_bottom_s(d, es, len, cmp, ctx): i64 {
+    var pos = 0;
+    var child = 1;
+    while (child < len - 1) {
+        var cp = d + child * es;
+        if (fncall3(cmp, ctx, cp, cp + es) >= 0) {
+            child = child + 1;
+            cp = cp + es;
+        }
+        _bh_cp(d + pos * es, cp, es);
+        pos = child;
+        child = 2 * pos + 1;
+    }
+    if (child == len - 1) {
+        _bh_cp(d + pos * es, d + child * es, es);
+        pos = child;
+    }
+    return pos;
+}
+
+# Push the esize bytes at src onto sized heap h: 0, or -1 with the heap unchanged when growth is
+# refused. src is copied before any growth, so it may point into the heap.
+fn heap_push_at(h, src): i64 {
+    var es = load64(h + 24);
+    _bh_cp(h + 64, src, es);
+    var pos = load64(h + 8);
+    if (pos == load64(h + 16)) {
+        if (heap_reserve(h, 1) < 0) { return 0 - 1; }
+    }
+    store64(h + 8, pos + 1);
+    _bh_up_s(h, load64(h), es, pos, load64(h + 32), load64(h + 40));
+    return 0;
+}
+
+# Pop sized heap h: 1 with the element that orders first copied to dst (skipped when dst is 0;
+# dst may not point into the heap's buffer), or 0 when empty. Never allocates.
+fn heap_pop_into(h, dst): i64 {
+    var len = load64(h + 8);
+    if (len == 0) { return 0; }
+    var d = load64(h);
+    var es = load64(h + 24);
+    if (dst != 0) { _bh_cp(dst, d, es); }
+    len = len - 1;
+    store64(h + 8, len);
+    if (len == 0) { return 1; }
+    _bh_cp(h + 64, d + len * es, es);
+    var cmp = load64(h + 32);
+    var ctx = load64(h + 40);
+    _bh_up_s(h, d, es, _bh_bottom_s(d, es, len, cmp, ctx), cmp, ctx);
+    return 1;
+}
+
+# A pointer to the first element of h (either kind), or 0 when empty. Valid until the heap
+# changes.
+fn heap_peek_at(h): i64 {
+    if (load64(h + 8) == 0) { return 0; }
+    return load64(h);
+}
+
+# Replace the first element of sized heap h with the esize bytes at src (Rust's PeekMut), the
+# old one copied to dst first (skipped when dst is 0; dst may be src, not another place in the
+# heap's buffer): 1, or 0 with nothing changed when empty. Never allocates.
+fn heap_replace_top_at(h, src, dst): i64 {
+    var len = load64(h + 8);
+    if (len == 0) { return 0; }
+    var d = load64(h);
+    var es = load64(h + 24);
+    _bh_cp(h + 64, src, es);
+    if (dst != 0) { _bh_cp(dst, d, es); }
+    _bh_down_s(h, d, es, 0, len, load64(h + 32), load64(h + 40));
+    return 1;
+}
+
+# ---- from an array ----
+
+# Rust rebuild (From<Vec<T>>): sift_down_range(i, n) for i from n/2 - 1 down to 0.
+fn _bh_rebuild(h): i64 {
+    var n = load64(h + 8);
+    var d = load64(h);
+    var es = load64(h + 24);
+    var cmp = load64(h + 32);
+    var ctx = load64(h + 40);
+    var word = load64(h + 56);
+    var i = n / 2;
+    while (i > 0) {
+        i = i - 1;
+        if (word == 1) {
+            if (cmp == 0) { _bh_down_wi(d, i, n); }
+            else { _bh_down_w(d, i, n, cmp, ctx); }
+        } else {
+            _bh_cp(h + 64, d + i * es, es);
+            _bh_down_s(h, d, es, i, n, cmp, ctx);
+        }
+    }
+    return 0;
+}
+
+# Fill new heap h with a copy of src[0..n) and heapify it; h itself, or 0 (h freed) when n is
+# negative or the buffer is refused.
+fn _bh_fill(h, src, n): i64 {
+    if (h == 0) { return 0; }
+    if (n < 0) {
+        heap_free(h);
+        return 0;
+    }
+    if (n == 0) { return h; }
+    if (heap_reserve(h, n) < 0) {
+        heap_free(h);
+        return 0;
+    }
+    var es = load64(h + 24);
+    var d = load64(h);
+    var i = 0;
+    while (i < n) {
+        _bh_cp(d + i * es, src + i * es, es);
+        i = i + 1;
+    }
+    store64(h + 8, n);
+    _bh_rebuild(h);
+    return h;
+}
+
+# A word heap holding a copy of the n words at src, heapified as Rust's From<Vec<T>> does; 0 when
+# refused (n < 0, or either block; nothing is kept).
+fn heap_from_array_a(a, src, n, cmp, ctx): i64 {
+    return _bh_fill(heap_new_a(a, cmp, ctx), src, n);
+}
+
+# A sized heap holding a copy of the n esize-byte elements at src, heapified as Rust's
+# From<Vec<T>> does; 0 when refused (n < 0, or either block; nothing is kept).
+fn heap_from_array_sized_a(a, src, n, esize, cmp, ctx): i64 {
+    return _bh_fill(heap_new_sized_a(a, esize, cmp, ctx), src, n);
+}
+
+# ---- shared ----
+
+# The number of elements in h.
+fn heap_len(h): i64 { return load64(h + 8); }
+
+# The number of elements h holds before its next growth.
+fn heap_cap(h): i64 { return load64(h + 16); }
+
+# The element size of h in bytes (8 for a word heap).
+fn heap_esize(h): i64 { return load64(h + 24); }
+
+# The backing array: element i at heap_data(h) + i * heap_esize(h) for i < heap_len(h), in
+# Rust's order; read-only, valid until the next push or reserve (0 before the first buffer).
+fn heap_data(h): i64 { return load64(h); }
+
+# Empty h, keeping its buffer (cap unchanged). Never allocates.
+fn heap_clear(h): i64 {
+    store64(h + 8, 0);
+    return 0;
+}
+
+# Give h's buffer and header back to the Allocator it was made with. 0 (h == 0 is a no-op).
+fn heap_free(h): i64 {
+    if (h == 0) { return 0; }
+    var a = load64(h + 48);
+    var d = load64(h);
+    if (d != 0) { free_via(a, d); }
+    free_via(a, h);
+    return 0;
+}

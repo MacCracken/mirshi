@@ -4,10 +4,10 @@
 #           syscalls.cyr (sys_read/sys_close/sys_sleep_ms, and its _agnos_blob_* /
 #           _agnos_wait_poll / _agnos_kill_reap child helpers).
 #
-# AGNOS has no epoll_create1 / fcntl / clone / wait4 — the epoll/timerfd/clone
-# machinery the Linux async loop is built on does not exist (SYS_EPOLL_CREATE = #19
-# has no `1` variant; there is no SYS_FCNTL / SYS_WAIT4). So this peer runs tasks SERIALLY,
-# to completion, mirroring the v6.2.3 thread.cyr → thread_agnos.cyr fallback. What agnos DOES
+# AGNOS has no fcntl / clone / wait4, and its epoll (#19 - #21) watches sockets, channels,
+# signalfds and timerfds but no pipe or file, so the Linux loop's machinery does not carry over.
+# This peer runs tasks SERIALLY, to completion, mirroring the v6.2.3 thread.cyr → thread_agnos.cyr
+# fallback: one fd is waited for (async_await_readable_ms), a task is never parked. What agnos DOES
 # have is used where the Linux verbs need a second process (6.6.10): async_timeout forks the
 # body (fork#96, 1.56.55) and bounds it with a deadline and kill_tree; async_run_process spawns
 # from disk (#43, 1.57.6) under a deadline; async_spawn_process is a serial task around that.
@@ -40,18 +40,18 @@ var TASK_WAITING = 1;
 var TASK_DONE = 2;
 
 # Task struct: { fp, arg, state, next, wait_fd, result } = 48 bytes (mirror async.cyr).
-# wait_fd is unused on agnos (no epoll parking; tasks run to completion inline);
+# wait_fd is unused on agnos (no task is parked; tasks run to completion inline);
 # result (@40, v6.4.34 F2) carries the task fn's return so task_join hands it back.
 var TASK_SIZE = 48;
 
 # Runtime struct: { epfd, tasks, task_count, active, allocator, current } = 48
-# bytes (mirror async.cyr F1). epfd is unused on agnos (no epoll for arbitrary
-# fds) and stored as -1; current is unused (serial run-to-completion loop).
+# bytes (mirror async.cyr F1). epfd is unused on agnos (no task is parked, so a
+# runtime has nothing to watch) and stored as -1; current is unused (serial run-to-completion loop).
 var RT_SIZE = 48;
 
 # Create a new async runtime backed by allocator `a`. No epoll instance is
-# created (agnos has no epoll_create1; the cooperative loop below needs none —
-# tasks run to completion inline). epfd slot holds -1.
+# created (the loop below needs none — tasks run to completion inline — and agnos
+# never frees one's watch list). epfd slot holds -1.
 fn async_new_in(a): i64 {
     var rt = alloc_via(a, RT_SIZE);
     if (rt == 0) { return 0; }
@@ -87,8 +87,8 @@ fn async_spawn(rt, fp, arg): i64 {
 
 # One serial step (mirror async.cyr _async_step, v6.4.37). Runs every TASK_READY task
 # to completion, capturing its return into the result slot (@40); returns the count of
-# tasks whose state is not DONE. AGNOS has no epoll/parking, so there is no wait phase — the
-# `ran == 0` guard returns 0 (a task never parks here).
+# tasks whose state is not DONE. No task parks here, so there is no wait phase — the
+# `ran == 0` guard returns 0.
 fn _async_step(rt): i64 {
     var active = 0;
     var ran = 0;
@@ -247,7 +247,7 @@ fn async_run_process(rt, path, argv, envp, ms): i64 {
     return _async_agnos_run(path, argv, envp, ms);
 }
 
-# Cooperative write-readiness wait (agnos): no epoll — no-op, like async_wait_fd. v6.4.38.
+# Cooperative write-readiness wait (agnos): nothing parks — no-op, like async_wait_fd. v6.4.38.
 fn async_wait_writable(rt, fd): i64 {
     return 0;
 }
@@ -265,7 +265,7 @@ fn async_accept(rt, listen_fd): i64 {
     return 0;
 }
 
-# recv task (agnos): a plain blocking read inline — no epoll. v6.4.39. (A socket fd blocks
+# recv task (agnos): a plain blocking read inline. v6.4.39. (A socket fd blocks
 # under the peer's recv deadline; a pipe/channel fd blocks on agnos 1.57.8+ — sys_read passes
 # a4 = 0 — and answers -2 "nothing yet" on an older kernel.)
 fn _async_recv_task(ctx): i64 {
@@ -283,7 +283,7 @@ fn async_recv(rt, fd, buf, len): i64 {
     store64(ctx + 32, rt);
     return async_spawn(rt, &_async_recv_task, ctx);
 }
-# send task (agnos): a plain blocking write inline — no epoll. v6.4.39.
+# send task (agnos): a plain blocking write inline. v6.4.39.
 fn _async_send_task(ctx): i64 {
     return sys_write(load64(ctx + 8), load64(ctx + 16), load64(ctx + 24));
 }
@@ -327,19 +327,34 @@ fn async_read(fd, buf, len): i64 {
 
 # Wait for `fd` to be readable, or until `ms` milliseconds elapse (`ms` < 0: no limit). Returns 1
 # if it became readable — data, EOF, or a pending connection on a listening socket — and 0 at the
-# deadline. The epoll backend's contract, built on the socket adapter's readiness probe
-# (_agnos_fd_ready, lib/syscalls_x86_64_agnos.cyr): agnos has no non-consuming probe, so a ready
-# listener's conn is PRE-ACCEPTED and a ready conn's first byte PEEKED into a stash that the next
-# accept / read delivers first. Between probes it sleeps (sleep_ms#41 blocks only this process,
-# 1.57.7) with a 1, 2, 4 … 32 ms backoff capped by the time left. Elapsed time is the larger of
-# chrono's monotonic clock and the naps taken (each sleeps AT LEAST its ms), so a clock that
-# stands still — a refused boot on agnos <= 1.57.6 — still reaches the deadline.
-# ⚠ An fd the probe cannot see — a pipe, a file, the keyboard — answers 1 at once: agnos 1.57.8+
+# deadline. On agnos 1.57.18+ it is one epoll_wait#21 in the kernel, which takes nothing from the fd
+# (_agnos_fd_wait, lib/syscalls_x86_64_agnos.cyr); a signal (-4) waits again for what is left.
+# ⚠ An fd the kernel cannot watch — a pipe, a file, the keyboard — answers 1 at once: agnos 1.57.8+
 # reads of those BLOCK until data or EOF, so the read that follows IS the wait (an `ms` bound is
-# therefore not honoured for them). CHANGELOG [6.6.19]
+# therefore not honoured for them). CHANGELOG [6.6.19] [6.7.22]
+#
+# An older kernel has the socket adapter's readiness probe alone (_agnos_fd_ready), and no probe that
+# leaves data in place: a ready listener's conn is PRE-ACCEPTED and a ready conn's first byte PEEKED
+# into a stash that the next accept / read delivers first; a channel answers 1 at once, as a pipe.
+# Between probes it sleeps (sleep_ms#41 blocks only this process, 1.57.7) with a 1, 2, 4 … 32 ms
+# backoff capped by the time left. Elapsed time is the larger of chrono's monotonic clock and the naps
+# taken (each sleeps AT LEAST its ms), so a clock that stands still — a refused boot on
+# agnos <= 1.57.6 — still reaches the deadline. The probe also serves a 1.57.18 kernel that has no fd
+# left for the epoll instance (-12).
 fn async_await_readable_ms(fd, ms): i64 {
-    if (_agnos_fd_ready(fd) != 0) { return 1; }      # ready, or no probe: the read waits
     var t0 = clock_now_ms();
+    var left = ms;
+    var r = _agnos_fd_wait(fd, 0, left);
+    while (r == 0 - 4) {
+        if (ms >= 0) {
+            left = ms - (clock_now_ms() - t0);
+            if (left < 0) { left = 0; }
+        }
+        r = _agnos_fd_wait(fd, 0, left);
+    }
+    if (r > 0 || r == 0 - 9) { return 1; }
+    if (r == 0) { return 0; }
+    if (_agnos_fd_ready(fd) != 0) { return 1; }      # ready, or no probe: the read waits
     var slept = 0;
     var nap = 1;
     while (1 == 1) {
@@ -365,26 +380,63 @@ fn async_await_readable(fd): i64 {
     return 0;
 }
 
-# Cooperative fd-wait (mirror async.cyr F1). AGNOS has no epoll and its reads
+# Cooperative fd-wait (mirror async.cyr F1). The loop is serial and agnos reads
 # block until data, so parking is a no-op — the task's subsequent blocking read
 # already waits. Present so consumers stay target-agnostic.
 fn async_wait_fd(rt, fd): i64 {
     return 0;
 }
 
-# v6.5.26 — read-OR-write wait (agnos): no epoll, and reads block, so parking is a no-op
+# v6.5.26 — read-OR-write wait (agnos): the loop is serial and reads block, so parking is a no-op
 # exactly like async_wait_fd / async_wait_writable above. Present so a consumer written
 # against the epoll backend still links and runs on agnos.
 fn async_wait_rw(rt, fd): i64 {
     return 0;
 }
 
-# v6.5.26 — one direction of a byte relay (agnos). The blocking read IS the wait on this
-# target, so this is the epoll body minus the park. Returns bytes WRITTEN, 0 on clean EOF.
+# The deadline parks (6.7.21): the same no-op park as async_wait_fd above — agnos has no reactor
+# and its reads block, so the task's next blocking read is the wait, with no deadline (the
+# epoll / kqueue / IOCP backends wake the task at `ms`). Present so a consumer written against
+# them links and runs here.
+fn async_wait_fd_ms(rt, fd, ms): i64 {
+    return 0;
+}
+# The no-op writable park with a deadline (see async_wait_fd_ms). 6.7.21.
+fn async_wait_writable_ms(rt, fd, ms): i64 {
+    return 0;
+}
+# The no-op read-or-write park with a deadline (see async_wait_fd_ms). 6.7.21.
+fn async_wait_rw_ms(rt, fd, ms): i64 {
+    return 0;
+}
+# 0: no park here ends at a deadline. 6.7.21.
+fn async_timed_out(rt): i64 {
+    return 0;
+}
+
+# v6.5.26 — one direction of a byte relay (agnos). The same contract as every backend
+# (lib/async.cyr states it): read once, then write what was read. The blocking read IS the wait on
+# this target, and so is the blocking write: agnos has no non-blocking fd (fd_set_nonblocking is
+# -38), so no write answers would-block and the stop at one (6.7.21's D3: a source that can be moved
+# back stops there, as sendfile does) never arises — every byte read is written before it returns:
+# a pipe write waits for room, a socket write for its send deadline. A short write (the deadline
+# passed, or the reader left) resumes at the remainder; an error is the answer; a write answering 0
+# is -EIO (-5). A send deadline (sock_set_send_timeout) ends the relay with an error, as on every
+# target: the write that moves nothing by it answers -EAGAIN (-11, as Linux's expired SO_SNDTIMEO;
+# -1 until 6.7.21's a23), so after at most two deadlines. Returns
+# the count relayed (= read), 0 at a clean EOF, or a negative error (after a partial write the
+# error only). 6.7.20's a16; it returned the bytes WRITTEN and lost the rest. CHANGELOG [6.7.21]
 fn async_relay_once(rt, rfd, wfd, buf, len): i64 {
     var n = sys_read(rfd, buf, len);
     if (n <= 0) { return n; }
-    return sys_write(wfd, buf, n);
+    var off = 0;
+    while (off < n) {
+        var w = sys_write(wfd, buf + off, n - off);
+        if (w < 0) { return w; }
+        if (w == 0) { return 0 - 5; }                   # EIO, as sock_send_all
+        off = off + w;                                  # short: resume at the remainder
+    }
+    return n;
 }
 
 # Run `fp(arg)` with a timeout (ms). Returns the function's result, or -1 when it did not finish

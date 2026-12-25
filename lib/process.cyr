@@ -8,8 +8,8 @@
 #   freestanding.
 # process.cyr — process management
 # Usage: include "lib/process.cyr"
-# Includes its own definers (6.6.9): syscalls.cyr, alloc.cyr, string.cyr, result.cyr, vec.cyr, str.cyr;
-# and io.cyr on Linux / macOS (env_block, 6.7.16).
+# Includes its own definers (6.6.9): syscalls.cyr, alloc.cyr, string.cyr, result.cyr, vec.cyr, str.cyr,
+# io.cyr (env_block, 6.7.16; on every target since 6.7.20, for path_which).
 #
 # v5.10.18 — was hard-blocked on `O_WRONLY` from `lib/io.cyr` for
 # the `/dev/null` redirect in `run_capture`; cyrius's own
@@ -31,6 +31,10 @@ include "lib/string.cyr"
 include "lib/result.cyr"
 include "lib/vec.cyr"
 include "lib/str.cyr"
+# The environment exec_cmd forwards is lib/io.cyr's env_block (see _read_environ_envp), and
+# path_which reads PATH and stats each candidate through it (env_block, xstat). io.cyr includes
+# nothing of this module, so there is no cycle. CHANGELOG [6.7.16] [6.7.20]
+include "lib/io.cyr"
 
 # v6.0.51: Win32 has no fork/exec — the Windows process surface lives in a
 # CreateProcessW-based variant. The POSIX implementations below are guarded
@@ -52,12 +56,363 @@ include "lib/process_win.cyr"
 include "lib/process_agnos.cyr"
 #endif
 
+# ── path_which: a bare program name looked up on $PATH, on every target (6.7.20) ──────────────
+# execve(2) does no PATH lookup (that is libc's execvp), and every exec_* verb here but exec_feed
+# (6.7.22, which asks path_which itself) takes a resolved path, so a caller that runs a tool by name
+# without a shell needs the lookup itself. The rules
+# (proposals/archived/2026-11-06-path-which.md; 6.7.20's D2 and a2):
+#   1. Only ABSOLUTE entries are searched. An empty entry, `.` and any relative one are skipped: what
+#      they name is chosen by the current directory, the PATH hijack (6.6.20 started the stdlib's own
+#      system programs by absolute path for the same reason; a bare name handed to exec_vec on Windows
+#      is still searched for in the cwd by CreateProcessW, which is what path_which's answer avoids).
+#   2. A hit is a regular file with execute permission, following symlinks: stat, S_ISREG, access(X_OK).
+#   3. A name that is empty or holds a `/` (on Windows also `\` or `:`) is 0: the caller has a path.
+#   4. PATH unset is 0 — no built-in default list (a caller passes its own to path_which_in).
+#   5. A trailing separator on an entry is not doubled: `/usr/bin/` gives `/usr/bin/sh`.
+#   6. Windows: entries split on `;` (one inside double quotes is part of the entry) and every `"` is
+#      dropped; the candidate is `<dir>\<name>.exe`, or `<dir>\<name>` when the name already ends in
+#      `.exe` (any case). A `.bat` / `.cmd` is never an answer: exec_vec's arguments must not reach
+#      cmd.exe's parser. Absolute is `X:\`, `X:/` or two separators (UNC, `\\?\`); `\dir` and `C:dir`
+#      depend on the current drive / directory and are skipped. A hit is a file that is not a
+#      directory (Windows has no execute bit); a symlink is followed.
+#   7. agnos has no access(2): a regular file is a hit.
+#   8. One allocation per hit — the answer — and none per miss: each candidate is built in a frame
+#      buffer, PATH is read in place (POSIX: lib/io.cyr's environment block; agnos: the staged envp;
+#      Windows: GetEnvironmentVariableW into the frame).
+# Inherent limits: the file can change between the lookup and the exec, and access(2) asks about the
+# REAL uid. CHANGELOG [6.7.20]
+
+# The candidate buffer: room for every path the target accepts, so a candidate that does not fit is
+# one no stat could find. Linux refuses a path of 4,096 bytes or more (ENAMETOOLONG; macOS at 1,024).
+# Windows takes 32,767 UTF-16 units through the reroutes' `\\?\` prefix, which UTF-8 spells in at most
+# 98,301 bytes. One fn's frame, under the per-fn budget: never the heap.
+#ifdef CYRIUS_TARGET_WIN
+const _PWH_CAP = 102400;
+const _PWH_LIST_SEP = 59;
+const _PWH_DIR_SEP = 92;
+#endif
+#ifndef CYRIUS_TARGET_WIN
+const _PWH_CAP = 4096;
+const _PWH_LIST_SEP = 58;
+const _PWH_DIR_SEP = 47;
+#endif
+
+# The first runnable file named `name` on $PATH as a fresh NUL-terminated absolute path, or 0 (not
+# found, PATH unset, a name that is empty or a path, or a refused allocation). See the rules above.
+# On Linux the environment is the initial stack's envp (6.7.21; /proc/self/environ only where no
+# landing ran), so PATH is read without /proc too (it read as unset). A cx guest reads
+# cxvm's environment and keeps these (Linux) rules on every host: a Windows host's PATH holds `;`-separated
+# drive paths under the name `Path`, so there it answers 0 (6.7.20's a6). CHANGELOG [6.7.20]
+fn path_which(name): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    var nl = _pwh_name_len(name);
+    if (nl < 0) { return 0; }
+    return _pwh_win_path(name, nl);
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    var p = _pwh_env_path();
+    if (p == 0) { return 0; }
+    return path_which_in(p, name);
+    #endif
+}
+
+# path_which over `path_env`, a PATH-shaped NUL-terminated string (`:`-separated; `;` on Windows),
+# instead of the environment's: for a caller holding its own list, and for tests. 0 for a 0 list.
+fn path_which_in(path_env, name): i64 {
+    var nl = _pwh_name_len(name);
+    if (nl < 0) { return 0; }
+    if (path_env == 0) { return 0; }
+    var cand[_PWH_CAP];
+    var i = 0;
+    var c = load8(path_env);
+    while (c != 0) {
+        var n = 0;                                  # bytes of this entry in cand; -1 once it outgrew it
+        var q = 0;                                  # inside double quotes (Windows)
+        while (c != 0) {
+            if (c == _PWH_LIST_SEP && q == 0) { break; }
+            var keep = 1;
+            #ifdef CYRIUS_TARGET_WIN
+            if (c == 34) { q = 1 - q; keep = 0; }
+            #endif
+            if (keep == 1) { n = _pwh_put(&cand, n, c); }
+            i = i + 1;
+            c = load8(path_env + i);
+        }
+        if (n > 0) {
+            var o = _pwh_try(&cand, n, name, nl);
+            if (o > 0) { return _pwh_answer(&cand, o); }
+        }
+        if (c != 0) {                               # past the separator
+            i = i + 1;
+            c = load8(path_env + i);
+        }
+    }
+    return 0;
+}
+
+# The program an argv's element 0 names, for exec_feed on every target: the string itself when it is a
+# path, path_which's answer for a bare name, and 0 — nothing to run — for a null or empty element, or a
+# name PATH does not have. CHANGELOG [6.7.22]
+fn _proc_prog(a0): i64 {
+    if (a0 == 0) { return 0; }
+    if (load8(a0) == 0) { return 0; }
+    if (_pwh_name_len(a0) < 0) { return a0; }
+    return path_which(a0);
+}
+
+# The length of `name` when it can be looked up, else -1: 0, empty, or holding a `/` (on Windows a
+# `\` or `:` too) — a path of its own, which is the caller's to run.
+fn _pwh_name_len(name): i64 {
+    if (name == 0) { return 0 - 1; }
+    var n = 0;
+    var c = load8(name);
+    while (c != 0) {
+        if (c == 47) { return 0 - 1; }
+        #ifdef CYRIUS_TARGET_WIN
+        if (c == 92 || c == 58) { return 0 - 1; }
+        #endif
+        n = n + 1;
+        c = load8(name + n);
+    }
+    if (n == 0) { return 0 - 1; }
+    return n;
+}
+
+# Append byte `c` to the entry being built in `cand` (`n` bytes so far): the new length, or -1 once
+# the entry no longer fits (it stays -1, and the entry is skipped).
+fn _pwh_put(cand, n, c): i64 {
+    if (n < 0) { return n; }
+    if (n >= _PWH_CAP) { return 0 - 1; }
+    store8(cand + n, c);
+    return n + 1;
+}
+
+# 1 when byte `c` separates directories: `/`, and on Windows `\` too.
+fn _pwh_is_sep(c): i64 {
+    if (c == 47) { return 1; }
+    #ifdef CYRIUS_TARGET_WIN
+    if (c == 92) { return 1; }
+    #endif
+    return 0;
+}
+
+# 1 when the `n`-byte entry at `p` is absolute (rules 1 and 6).
+fn _pwh_absolute(p, n): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (n >= 2) {
+        if (_pwh_is_sep(load8(p)) == 1 && _pwh_is_sep(load8(p + 1)) == 1) { return 1; }
+    }
+    if (n < 3) { return 0; }
+    var d = load8(p) | 32;
+    if (d < 97 || d > 122) { return 0; }
+    if (load8(p + 1) != 58) { return 0; }
+    return _pwh_is_sep(load8(p + 2));
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    if (n < 1) { return 0; }
+    if (load8(p) == 47) { return 1; }
+    return 0;
+    #endif
+}
+
+# 4 when the candidate for `name` (`nl` bytes) gets `.exe` appended (Windows, a name not already
+# ending in `.exe` in any case), else 0.
+fn _pwh_ext(name, nl): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (nl < 4) { return 4; }
+    var t = name + nl - 4;
+    if (load8(t) != 46) { return 4; }
+    if ((load8(t + 1) | 32) != 101) { return 4; }
+    if ((load8(t + 2) | 32) != 120) { return 4; }
+    if ((load8(t + 3) | 32) != 101) { return 4; }
+    #endif
+    return 0;
+}
+
+# One PATH entry, already in `cand` (`n` bytes): completes the candidate there (the separator unless
+# the entry ends in one, the name, `.exe` on Windows, a NUL) and answers its length when it is a hit,
+# else 0. An entry that is not absolute, or a candidate that does not fit, is no hit.
+fn _pwh_try(cand, n, name, nl): i64 {
+    if (_pwh_absolute(cand, n) == 0) { return 0; }
+    var o = n;
+    if (_pwh_is_sep(load8(cand + n - 1)) == 0) {
+        if (o >= _PWH_CAP) { return 0; }
+        store8(cand + o, _PWH_DIR_SEP);
+        o = o + 1;
+    }
+    var ext = _pwh_ext(name, nl);
+    if (o + nl + ext >= _PWH_CAP) { return 0; }
+    memcpy(cand + o, name, nl);
+    o = o + nl;
+    if (ext == 4) {
+        memcpy(cand + o, ".exe", 4);
+        o = o + 4;
+    }
+    store8(cand + o, 0);
+    if (_pwh_runnable(cand) == 0) { return 0; }
+    return o;
+}
+
+# The answer: a fresh copy of the `n`-byte candidate in `cand` (NUL-terminated there), the one
+# allocation a lookup makes; 0 when the heap refuses it.
+fn _pwh_answer(cand, n): i64 {
+    var r = alloc(n + 1);
+    if (r == 0) { return 0; }
+    memcpy(r, cand, n + 1);
+    return r;
+}
+
+# 1 when the NUL-terminated path `p` is a hit (rules 2, 6 and 7).
+fn _pwh_runnable(p): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    return _pwh_win_runnable(p);
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    var st[STAT_BUFSZ];
+    if (xstat(p, &st) != 0) { return 0; }                                 # stat follows a symlink
+    if ((load32(&st + STAT_MODE) & 0xF000) != 0x8000) { return 0; }       # S_IFMT != S_IFREG
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 1;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (sys_access(p, 1) != 0) { return 0; }                              # X_OK
+    return 1;
+    #endif
+    #endif
+}
+
+#ifndef CYRIUS_TARGET_WIN
+# The value of PATH where it lies — in lib/io.cyr's environment block (env_block), or on agnos in the
+# envp its kernel staged on the init stack (as _agnos_getenv reads it, without its copy) — or 0 when
+# it is not set. Never a copy: a lookup that misses allocates nothing (rule 8).
+fn _pwh_env_path(): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    var base = _agnos_argv_base();
+    if (base == 0) { return 0; }
+    var ebase = base + 8 + (load64(base) + 1) * 8;      # &envp[0], past argv's NULL
+    var j = 0;
+    while (j < 256) {                                    # _agnos_getenv's bound
+        var ep = load64(ebase + j * 8);
+        if (ep == 0) { return 0; }
+        if (_pwh_is_path_var(ep) == 1) { return ep + 5; }
+        j = j + 1;
+    }
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    var len = 0;
+    var b = env_block(&len);
+    if (b == 0) { return 0; }
+    var i = 0;
+    while (i < len) {
+        if (_pwh_is_path_var(b + i) == 1) { return b + i + 5; }
+        while (i < len && load8(b + i) != 0) { i = i + 1; }
+        i = i + 1;
+    }
+    return 0;
+    #endif
+}
+
+# 1 when the NUL-terminated entry at `e` is `PATH=...`.
+fn _pwh_is_path_var(e): i64 {
+    if (load8(e) != 80) { return 0; }
+    if (load8(e + 1) != 65) { return 0; }
+    if (load8(e + 2) != 84) { return 0; }
+    if (load8(e + 3) != 72) { return 0; }
+    if (load8(e + 4) != 61) { return 0; }
+    return 1;
+}
+#endif
+
+#ifdef CYRIUS_TARGET_WIN
+# path_which's Windows arm: PATH read with GetEnvironmentVariableW (0xF050) into this frame — a value
+# is at most 32,767 units — instead of getenv's two heap copies, then walked by _pwh_win_walk. The
+# size passed is exactly 32,768 units: wine 11.23 keeps (size - 1) * 2 bytes in a 16-bit length, so a
+# larger size wraps there and the call answers the size it needs without writing (32,772 answered 99
+# and wrote nothing); Windows 11 (cass) takes 32,772. 32,768 holds any value and is right on both.
+fn _pwh_win_path(name, nl): i64 {
+    var w[65536];
+    var wn[16];
+    var o = _win_wput(&wn, 0, 80);
+    o = _win_wput(&wn, o, 65);
+    o = _win_wput(&wn, o, 84);
+    o = _win_wput(&wn, o, 72);
+    _win_wput(&wn, o, 0);
+    var n = syscall(0xF050, &wn, &w, 32768);
+    if (n <= 0) { return 0; }                   # unset (or set and empty)
+    if (n >= 32768) { return 0; }               # did not fit: never, for a Windows value
+    return _pwh_win_walk(&w, n, name, nl);
+}
+
+# The `n` UTF-16 units of PATH at `w`, entry by entry: each converted to UTF-8 straight into the
+# candidate frame (the 0xF019 reroute widens it back) under path_which_in's rules. A fn of its own:
+# each of the two buffers must fit ONE fn's frame budget. A lone surrogate is written in its 3-byte
+# form, which the reroute refuses, so such an entry finds nothing.
+fn _pwh_win_walk(w, n, name, nl): i64 {
+    var cand[_PWH_CAP];
+    var i = 0;
+    while (i < n) {
+        var o = 0;
+        var q = 0;
+        while (i < n) {
+            var u = _win_wget(w, i);
+            if (u == 59 && q == 0) { break; }
+            var k = 1;
+            if (u == 34) { q = 1 - q; }
+            elif (o >= 0) {
+                var cp = u;
+                if (_win_wpair(w, i, n) == 1) {
+                    cp = 0x10000 + ((u - 0xD800) << 10) + (_win_wget(w, i + 1) - 0xDC00);
+                    k = 2;
+                }
+                if (o + 4 < _PWH_CAP) { o = _win_put_u8(&cand, o, cp); }
+                else { o = 0 - 1; }
+            }
+            elif (_win_wpair(w, i, n) == 1) { k = 2; }
+            i = i + k;
+        }
+        i = i + 1;                                  # the `;`
+        if (o > 0) {
+            var r = _pwh_try(&cand, o, name, nl);
+            if (r > 0) { return _pwh_answer(&cand, r); }
+        }
+    }
+    return 0;
+}
+
+# 1 when the path `p` is a hit on Windows: it exists and is no directory (a directory link carries
+# the directory attribute). A reparse point that is no directory is asked further (_pwh_win_reparse).
+fn _pwh_win_runnable(p): i64 {
+    var at = syscall(61465, p);                 # GetFileAttributesW (narrow; `\\?\` past 247 units)
+    if (at == 4294967295) { return 0; }         # INVALID_FILE_ATTRIBUTES: none, or a refused path
+    if ((at & 16) != 0) { return 0; }           # FILE_ATTRIBUTE_DIRECTORY
+    if ((at & 1024) == 0) { return 1; }         # no reparse point: the file itself
+    return _pwh_win_reparse(p);
+}
+
+# A reparse point that is no directory. GetFileAttributesW answers for the LINK, so a dangling
+# symlink, or a file symlink to a directory, would read as a file: a symlink or junction (a name
+# surrogate, tag bit 29, from FindFirstFileW's dwReserved0) is followed by opening it, and its
+# target must be no directory. Any other tag is a file CreateProcessW starts: an App Execution Alias
+# (`python.exe` under WindowsApps) cannot be opened, yet runs.
+fn _pwh_win_reparse(p): i64 {
+    var fd[592];                                # WIN32_FIND_DATAW
+    var h = syscall(61462, p, &fd);             # FindFirstFileW: the entry itself (no wildcard got here)
+    if (h == 0 - 1) { return 0; }
+    syscall(61464, h);                          # FindClose
+    if ((load32(&fd + 36) & 0x20000000) == 0) { return 1; }
+    var f = file_open(p, O_RDONLY, 0);          # a plain open follows the link
+    if (f < 0) { return 0; }                    # dangling (-2); a directory target (-13)
+    var t = _win_handle_tag(f);
+    sys_close(f);
+    if (t == 0 - 1) { return 0; }
+    if ((t & 16) != 0) { return 0; }
+    return 1;
+}
+#endif
+
 #ifndef CYRIUS_TARGET_WIN
 #ifndef CYRIUS_TARGET_AGNOS
-
-# The environment exec_cmd forwards is lib/io.cyr's env_block (see _read_environ_envp). io.cyr
-# includes nothing of this module, so there is no cycle. CHANGELOG [6.7.16]
-include "lib/io.cyr"
 
 # ⛔ v6.6.6 — NO CHILD THIS MODULE SPAWNS OUTLIVES ITS PARENT, AND EVERY CHILD IT WAITS
 # FOR CAN BE BOUNDED.
@@ -353,6 +708,8 @@ fn _proc_tree_sweep(n, sig): i64 {
 # wait-status buffer — at least 4 bytes; never a signal number). TERM first, a grace of
 # `_PROC_GRACE_MS` (5 s) for the tree to go, then KILL whatever is left. Returns 0. The caller
 # must NOT waitpid `pid` again: it has been reaped here.
+# A `pid` of 1 or below is no child: it returns -1, signals nothing and leaves `stbuf` as it was.
+# ⛔ A refused fork answers -errno, and kill(-1) is every process of this user. CHANGELOG [6.7.23]
 #   Linux: the descendants are snapshotted from /proc/<pid>/task/*/children before the TERM;
 #          `pid` gets its TERM first, and each descendant ONE TERM once `pid` has gone (a
 #          second TERM kills a shell mid-EXIT-trap — see lib/regression.cyr's twin).
@@ -367,6 +724,7 @@ fn _proc_tree_sweep(n, sig): i64 {
 # stdlib — lib/async.cyr's async_run_process, cbt's test runner — SIGKILLed the pid alone and
 # left the grandchildren running. CHANGELOG [6.6.10]
 fn proc_kill_tree(pid, stbuf): i64 {
+    if (pid <= 1) { return 0 - 1; }
     #ifdef CYRIUS_TARGET_MACOS
     var g = _proc_kill_group(pid, stbuf);
     return g;
@@ -649,13 +1007,17 @@ fn _proc_wait_deadline(pid, stbuf, timeout_ms): i64 {
 
 # poll(POLLIN) one fd. >0 readable (or hung up / errored — poll reports POLLHUP and POLLERR
 # whether or not you asked for them, which is what ends the read loop when the child exits),
-# 0 timed out, <0 syscall error.
+# 0 timed out, <0 syscall error. A timeout past INT_MAX ms waits INT_MAX (~24.8 days): poll's is
+# a C int, so a deadline of 2^32 + 300 ms read as 300 ms and cut the capture, and 2^31 and up as
+# negative — no limit (lib/chrono.cyr's sleep_ms clamps the same way). CHANGELOG [6.7.20]
 fn _proc_poll_in(fd, timeout_ms): i64 {
+    var t = timeout_ms;
+    if (t > 0x7FFFFFFF) { t = 0x7FFFFFFF; }
     var pfd[8];
     store32(&pfd,     fd);
     store16(&pfd + 4, 1);   # POLLIN
     store16(&pfd + 6, 0);   # revents
-    return syscall(7, &pfd, 1, timeout_ms);
+    return syscall(7, &pfd, 1, t);
 }
 
 # Drain `fd` into `buf` (at most `buflen`), never blocking longer than `timeout_ms` WITHOUT
@@ -670,6 +1032,8 @@ fn _proc_poll_in(fd, timeout_ms): i64 {
 # mid-output — it is then killed at the wait deadline, or dies of SIGPIPE on its next write,
 # and either way the capture is incomplete. `exec_capture_status` reports that as the
 # deadline (-2), not as the SIGPIPE "crash" the reader itself caused. CHANGELOG [6.6.7]
+# Each read asks for at most 1 GiB (lib/io.cyr _io_rw_chunk): a `buflen` over INT_MAX was one
+# request Darwin refuses (-EINVAL), so the capture ended empty on macOS. CHANGELOG [6.7.19]
 var _proc_read_cut = 0;
 
 fn _proc_read_pipe(fd, buf, buflen, timeout_ms): i64 {
@@ -688,7 +1052,7 @@ fn _proc_read_pipe(fd, buf, buflen, timeout_ms): i64 {
             if (pr < 0) { rgo = 0; _proc_read_cut = 2; }
         }
         if (rgo == 1) {
-            var n = sys_read(fd, buf + total, buflen - total);
+            var n = sys_read(fd, buf + total, _io_rw_chunk(buflen - total));
             if (n <= 0) { rgo = 0; }
             else {
                 total += n;
@@ -1084,8 +1448,8 @@ fn exec_env_str(args, env): i64 {
 # new STR-path dispatch) to 32 (byte literal for space). Hits the
 # byte path of str_split's v5.10.43 runtime dispatch.
 # The NULL-terminated envp array execve wants, holding this process's whole environment: the
-# block lib/io.cyr's env_block answers (getenv's, read once to its end — /proc/self/environ on
-# Linux, the entry-stack envp on macOS). Each entry points into that block, which lives for the
+# block lib/io.cyr's env_block answers (getenv's, read once to its end — the entry-stack envp on
+# Linux (6.7.21) and macOS). Each entry points into that block, which lives for the
 # process and is only read, so the array survives fork into the child. Answers 0 when there is
 # no environment (the caller substitutes an empty one).
 # It opened /proc/self/environ itself, with ONE read of at most 65,535 bytes: macOS has no /proc,
@@ -1129,6 +1493,8 @@ fn _read_environ_envp(): i64 {
 # $PATH-resolved → ENOENT → silent rc=127. That broke every cyriusly heavy
 # verb (install/update/uninstall/setup/cmdtools): `cyriusly install <ver>`
 # printed "Installing..." then did nothing. See CHANGELOG.
+# To run one program by name without a shell, look it up with path_which (above) and pass its
+# answer to exec_vec / exec_capture / exec_env (6.7.20).
 fn exec_cmd(cmdline): i64 {
     var argv[40];
     store64(&argv + 0, "/bin/sh");
@@ -1139,6 +1505,209 @@ fn exec_cmd(cmdline): i64 {
     if (envp == 0) { envp = _proc_no_env(); }
     if (envp == 0) { return 0 - 1; }
     return _proc_exec_wait("/bin/sh", &argv, envp, false);
+}
+
+# ── exec_feed: bytes into a child's stdin while its stderr is read (6.7.22) ───────────────────
+# Every other verb here leaves the child the caller's stdin, so piping data into a tool (wl-copy,
+# gpg, zstd, a formatter) meant a fork, pipes and an execve of one's own — and these four, which
+# are what this verb is for (issues/archived/2026-11-14-process-has-no-spawn-that-feeds-stdin.md):
+#   1. NO DEADLOCK. A child filling its stderr pipe while its parent writes stdin blocks both. One
+#      poll loop moves both, and stderr is drained past `err_cap` (the rest is dropped).
+#   2. NO SIGPIPE. A write to a pipe with no reader raises it, and its default action ends the
+#      caller. ⭐ The parent keeps its own copy of the read end until it has stopped writing, so the
+#      pipe always has a reader and the signal is never raised: no mask to change, no signal to
+#      take back, the caller's own pending SIGPIPE untouched, and the same code on Linux and macOS
+#      (which has no signalfd). What a gone reader would have said with EPIPE, waitpid says.
+#   3. THE CHILD'S EXIT ENDS IT, not the end of its stderr: wl-copy and xclip leave a process
+#      behind that holds both pipes for as long as it serves the selection. waitpid is asked on
+#      every pass; what the child itself wrote is in the pipe by then and is read first.
+#   4. A BARE NAME is looked up on PATH (`_proc_prog`) and the child gets this process's environment.
+# The deadline is the captures' IDLE one, and the total is bounded as theirs is: only input the child
+# took and stderr that was KEPT count as progress, and both are finite — stderr past `err_cap` does
+# not, or a child that never stops writing it would never be cut. CHANGELOG [6.7.22]
+
+# A pump's state, i64 slots: +0 the stdin pipe's write end and +8 the held read end (both -1 once the
+# input is over), +16 stderr's read end (-1 at its end), +24 input bytes written, +32 stderr bytes kept.
+const _PROC_FEED_STATE = 40;
+
+# 1 when `r`, a read or write on a non-blocking pipe, says "nothing now" — EINTR, or the target's
+# EAGAIN (Linux 11, Darwin 35) — rather than an end or an error.
+fn _proc_would_block(r): i64 {
+    if (r == 0 - 4) { return 1; }
+    #ifdef CYRIUS_TARGET_MACOS
+    if (r == 0 - 35) { return 1; }
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    if (r == 0 - 11) { return 1; }
+    #endif
+    return 0;
+}
+
+# End the child's input: close the write end, so it reads end of file, and only then the read end
+# held against SIGPIPE.
+fn _proc_feed_eof(fs): i64 {
+    if (load64(fs) < 0) { return 0; }
+    sys_close(load64(fs));
+    sys_close(load64(fs + 8));
+    store64(fs, 0 - 1);
+    store64(fs + 8, 0 - 1);
+    return 0;
+}
+
+# Write what the stdin pipe has room for, ending the input once all `n` bytes are in it (or the pipe
+# refuses them). 1 when something moved, else 0.
+fn _proc_feed_in(fs, data, n): i64 {
+    var off = load64(fs + 24);
+    if (off < n) {
+        var w = sys_write(load64(fs), data + off, _io_rw_chunk(n - off));
+        if (_proc_would_block(w) == 1) { return 0; }
+        if (w > 0) { off += w; store64(fs + 24, off); }
+        if (w > 0 && off < n) { return 1; }
+    }
+    _proc_feed_eof(fs);
+    return 1;
+}
+
+# Read the stderr that is waiting, at most 64 KiB past what `cap` keeps in `buf`; its end closes
+# the pipe. 1 when bytes were kept or it ended, else 0 (nothing waiting, or only bytes to drop).
+fn _proc_feed_err(fs, buf, cap): i64 {
+    var fd = load64(fs + 16);
+    if (fd < 0) { return 0; }
+    var drop[4096];
+    var kept = load64(fs + 32);
+    var moved = 0;
+    for (var i = 0; i < 16; i += 1) {
+        var to = &drop;
+        var want = 4096;
+        if (kept < cap) { to = buf + kept; want = _io_rw_chunk(cap - kept); }
+        var r = sys_read(fd, to, want);
+        if (r <= 0) {
+            if (r != 0 && _proc_would_block(r) == 1) { break; }
+            sys_close(fd);
+            store64(fs + 16, 0 - 1);
+            moved = 1;
+            break;
+        }
+        if (kept < cap) { kept += r; moved = 1; }
+    }
+    store64(fs + 32, kept);
+    return moved;
+}
+
+# The child is over, or is about to be ended: keep what it left in its stderr pipe (bounded by `cap`;
+# a survivor may still be writing), then close every pipe end — before a kill, so a child stuck on a
+# full stderr or an empty stdin is let go of.
+fn _proc_feed_close(fs, buf, cap): i64 {
+    while (load64(fs + 32) < cap && _proc_feed_err(fs, buf, cap) == 1) { }
+    if (load64(fs + 16) >= 0) { sys_close(load64(fs + 16)); store64(fs + 16, 0 - 1); }
+    _proc_feed_eof(fs);
+    return 0;
+}
+
+# Pump child `pid` until it exits: 1 reaped (its status at `stbuf`), 0 the deadline ended its tree,
+# -1 waitpid never saw it — `_proc_wait_deadline`'s answers. `quiet` counts the ms since anything
+# moved, in poll's own slices, so a child that says nothing costs 20 wakeups a second, not a spin.
+fn _proc_feed_pump(fs, pid, data, n, buf, cap, stbuf): i64 {
+    var tmo = proc_timeout_ms();
+    var quiet = 0;
+    while (load64(fs) >= 0 || load64(fs + 16) >= 0) {
+        var w = sys_waitpid(pid, stbuf, 1);                      # WNOHANG
+        if (w == pid) { _proc_feed_close(fs, buf, cap); return 1; }
+        if (w < 0 && w != 0 - 4) { break; }                      # ECHILD: the wait below says so
+        if (tmo > 0 && quiet >= tmo) {
+            _proc_deadline_kills += 1;
+            _proc_feed_close(fs, buf, cap);
+            proc_kill_tree(pid, stbuf);
+            return 0;
+        }
+        var slice = 1;
+        if (quiet >= 50) { slice = 10; }
+        if (quiet >= 2000) { slice = 50; }
+        var pfd[16];                                             # an fd of -1 is an entry poll skips
+        store32(&pfd, load64(fs));
+        store32(&pfd + 4, 4);                                    # POLLOUT, revents 0
+        store32(&pfd + 8, load64(fs + 16));
+        store32(&pfd + 12, 1);                                   # POLLIN, revents 0
+        var pr = syscall(7, &pfd, 2, slice);
+        var moved = 0;
+        if (pr > 0) {
+            if (load16(&pfd + 6) != 0) { moved = _proc_feed_in(fs, data, n); }
+            if (load16(&pfd + 14) != 0) { moved += _proc_feed_err(fs, buf, cap); }
+        }
+        if (moved > 0) { quiet = 0; }
+        else {
+            if (pr != 0) { syscall(7, 0, 0, 1); slice = 1; }     # dropped bytes, or EINTR: time still passes
+            quiet += slice;
+        }
+    }
+    _proc_feed_close(fs, buf, cap);
+    return _proc_wait_deadline(pid, stbuf, tmo);                 # nothing left to move: only the exit
+}
+
+# The child of exec_feed: stdin from `ifd`, stderr into `efd`, stdout to /dev/null. Never returns.
+fn _proc_feed_child(ifd, efd, prog, argv, envp): i64 {
+    _proc_redirect(ifd, 0);
+    _proc_redirect(efd, 2);
+    var devnull = sys_open("/dev/null", 1, 0);                   # 1 = O_WRONLY (mirrors run_capture)
+    if (devnull >= 0) { _proc_redirect(devnull, 1); }
+    sys_execve(prog, argv, envp);
+    sys_exit(127);
+}
+
+# Run `args` (a cstr vec) with data[0..n) on its stdin, stdout to /dev/null and stderr kept in
+# err_buf[0..err_cap), and wait for its EXIT — not for a process it leaves behind holding the pipes.
+# args[0] with no `/` is looked up on PATH (path_which); the child gets this process's environment.
+# Returns the input bytes handed to the child's stdin — fewer than `n` when it ended first — or -1
+# when nothing ran: an empty argv, a name PATH does not have, a negative `n`, no pipe, no fork.
+# `err_len_out` (0: not wanted) gets the stderr bytes kept; what is past `err_cap` is read and dropped.
+# `status_out` is filled as exec_capture_status fills it: [0] the exit code, 128+sig, -2 at the
+# deadline, -1 nothing ran or the end was not seen; [1] 1 iff a signal ended it. Under
+# proc_set_timeout_ms a child that for that long neither takes input nor writes stderr that is kept,
+# nor exits, is ended with its whole tree. CHANGELOG [6.7.22]
+fn exec_feed(args, data, n, err_buf, err_cap, err_len_out, status_out): i64 {
+    store64(status_out, 0 - 1);
+    store64(status_out + 8, 0);
+    if (err_len_out != 0) { store64(err_len_out, 0); }
+    if (n < 0 || vec_len(args) < 1) { return 0 - 1; }
+    var prog = _proc_prog(vec_get(args, 0));
+    if (prog == 0) { return 0 - 1; }
+    var argv = _proc_ptrs(args);
+    if (argv == 0) { return 0 - 1; }
+    var envp = _read_environ_envp();
+    if (envp == 0) { envp = _proc_no_env(); }
+    if (envp == 0) { return 0 - 1; }
+    var ip[16];
+    var ep[16];
+    if (sys_pipe(&ip) < 0) { return 0 - 1; }
+    if (sys_pipe(&ep) < 0) { sys_close(load32(&ip)); sys_close(load32(&ip + 4)); return 0 - 1; }
+    var fs[_PROC_FEED_STATE];
+    store64(&fs, load32(&ip + 4));
+    store64(&fs + 8, load32(&ip));
+    store64(&fs + 16, load32(&ep));
+    store64(&fs + 24, 0);
+    store64(&fs + 32, 0);
+    if (fd_set_nonblocking(load64(&fs)) < 0 || fd_set_nonblocking(load64(&fs + 16)) < 0) {
+        sys_close(load32(&ep + 4));
+        _proc_feed_close(&fs, 0, 0);
+        return 0 - 1;
+    }
+    var _pg_ppid = sys_getpid();
+    var pid = sys_fork();
+    if (pid == 0) {
+        _proc_child_guard(_pg_ppid);
+        sys_close(load64(&fs));
+        sys_close(load64(&fs + 16));
+        _proc_feed_child(load64(&fs + 8), load32(&ep + 4), prog, argv, envp);
+    }
+    sys_close(load32(&ep + 4));
+    if (pid < 0) { _proc_feed_close(&fs, 0, 0); return 0 - 1; }
+    if (err_buf == 0) { err_cap = 0; }
+    var stbuf[4];
+    store32(&stbuf, 0 - 1);
+    var reaped = _proc_feed_pump(&fs, pid, data, n, err_buf, err_cap, &stbuf);
+    if (err_len_out != 0) { store64(err_len_out, load64(&fs + 32)); }
+    _proc_store_status(status_out, reaped, load32(&stbuf));
+    return load64(&fs + 24);
 }
 
 #endif

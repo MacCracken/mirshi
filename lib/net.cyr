@@ -15,7 +15,8 @@
 # there is a Winsock SOCKET and must be closed with sock_close, never sys_close.
 # Usage: include "lib/net.cyr"
 # Includes its own definers (6.6.9): syscalls.cyr, alloc.cyr, string.cyr, result.cyr, and io.cyr
-# for the resolver, and slice.cyr for the DNS reply parser (6.7.18).
+# for the resolver, slice.cyr for the DNS reply parser (6.7.18), chrono.cyr for the connect
+# wait's clock (6.7.19), and tls_hostid.cyr for net_parse_ipv6's parser (6.7.22).
 
 # 6.6.9: the line above used to be a Requires list for the caller (naming a retired agnosys
 # path), and a bare include compiled with ~11 undefined functions — sys_read/sys_write, alloc,
@@ -31,6 +32,11 @@ include "lib/result.cyr"
 include "lib/io.cyr"
 # 6.7.18 (the user's D1): the DNS reply parser reads the datagram through a fn-local slice.
 include "lib/slice.cyr"
+# 6.7.19: _net_wait_ms (net_connect_sa_nb's wait) measures what is left on clock_now_ns.
+include "lib/chrono.cyr"
+# 6.7.22: net_parse_ipv6 is the TLS host check's own IPv6 parser (_tn_parse_ipv6; that file has no
+# includes), so the address a caller dials is the address the certificate is checked against.
+include "lib/tls_hostid.cyr"
 
 # Syscall numbers
 var NSYS_SOCKET = 41;
@@ -87,6 +93,7 @@ enum IpOpt {
 }
 const _NET_EINPROGRESS = 36;
 const _NET_SO_REUSE = 0x0004;        # sock_reuse's option: SO_REUSEADDR
+const _NET_EMSGSIZE = 40;            # Darwin EMSGSIZE: a datagram the socket cannot carry
 #else
 #ifdef CYRIUS_TARGET_WIN
 # 6.6.11: Winsock (winsock2.h / ws2ipdef.h). The option values are the BSD ones, and the
@@ -110,6 +117,7 @@ enum IpOpt {
     IP_DROP_MEMBERSHIP = 13;
 }
 const _NET_EINPROGRESS = 10035;      # WSAEWOULDBLOCK: a non-blocking connect is under way
+const _NET_EMSGSIZE = 10040;         # WSAEMSGSIZE: a datagram the socket cannot carry
 # ⛔ sock_reuse's option on Windows is SO_EXCLUSIVEADDRUSE (~SO_REUSEADDR), NOT SO_REUSEADDR.
 # Windows' SO_REUSEADDR lets ANOTHER socket bind a port this server is using and take its
 # traffic; Linux's only lets a restarted server rebind past TIME_WAIT. EXCLUSIVEADDRUSE is the
@@ -135,14 +143,15 @@ enum IpOpt {
 }
 const _NET_EINPROGRESS = 115;
 const _NET_SO_REUSE = 2;             # sock_reuse's option: SO_REUSEADDR
+const _NET_EMSGSIZE = 90;            # Linux EMSGSIZE: a datagram the socket cannot carry
 #endif
 #endif
 
 # sockaddr_in: { family(2), port(2), addr(4), zero(8) } = 16 bytes
 # Write the sockaddr_in for `addr` (packed, network byte order) and host-order `port` into the
 # 16 bytes at `sa`; returns `sa`. The one copy of the layout: sockaddr_in (allocated) and
-# net_connect_nb (on the stack, allocator-free) both fill through it — net_connect_nb used to
-# inline its own copy. CHANGELOG [6.7.18]
+# sock_bind / sock_connect / net_connect_nb (on the stack, allocator-free) all fill through it —
+# net_connect_nb used to inline its own copy. CHANGELOG [6.7.18]
 fn _net_sa4_fill(sa, addr, port): i64 {
     memset(sa, 0, 16);
     #ifdef CYRIUS_TARGET_MACOS
@@ -173,11 +182,11 @@ fn sockaddr_in(addr, port): i64 {
 # network byte order) + host-order `port`, written at `sa`; returns `sa`. Parallels sockaddr_in's
 # Darwin length-byte split: Linux has u16 sin6_family@0; Darwin (BSD) has sin6_len(u8=28)@0 +
 # sin6_family(u8=30)@1. Layout: family@0/1, port@2 (NBO), flowinfo@4 (0), addr@8 (16 B),
-# scope_id@24 (0). The one copy of the layout: sockaddr_in6 and the allocator-free
-# net_connect_nb6 both fill through it (net_connect_nb6 used to inline a copy kept "in lock-step"
-# by hand). See docs/development/issues/archived/2026-06-15-cyrius-net-v6-darwin.md.
-# CHANGELOG [6.7.18]
-fn _net_sa6_fill(sa, addr16, port): i64 {
+# scope_id@24 (a host-order u32: the interface a link-local address is on; 0 = none). The one copy
+# of the layout: the sockaddr_in6 builders, net_connect_nb6 and sock_sendto6, scoped or not, all
+# fill through it. See docs/development/issues/archived/2026-06-15-cyrius-net-v6-darwin.md.
+# CHANGELOG [6.7.18], [6.7.22]
+fn _net_sa6_fill_scoped(sa, addr16, port, scope): i64 {
     memset(sa, 0, 28);
     #ifdef CYRIUS_TARGET_MACOS
     store8(sa, 28);                  # sin6_len (BSD)
@@ -190,16 +199,38 @@ fn _net_sa6_fill(sa, addr16, port): i64 {
     # flowinfo @4 stays 0 (memset). 16-byte address @8.
     store64(sa + 8,  load64(addr16));
     store64(sa + 16, load64(addr16 + 8));
-    # scope_id @24 stays 0 (memset).
+    store32(sa + 24, scope);
     return sa;
+}
+
+# _net_sa6_fill_scoped with no scope.
+fn _net_sa6_fill(sa, addr16, port): i64 {
+    return _net_sa6_fill_scoped(sa, addr16, port, 0);
+}
+
+# Whether `scope` fits sin6_scope_id, an unsigned 32-bit field. net_if_index's -1 ("no such
+# interface") does not, so a caller that passes it on unchecked is refused instead of dialling
+# interface 4294967295.
+fn _net_scope_ok(scope): bool {
+    return scope >= 0 && scope <= 0xFFFFFFFF;
 }
 
 # Build a sockaddr_in6 (28 bytes) from a 16-byte IPv6 address and a host-order port.
 # Returns the 28-byte struct, or 0 when the allocation is refused. CHANGELOG [6.6.10]
 fn sockaddr_in6(addr16, port): i64 {
+    return sockaddr_in6_scoped(addr16, port, 0);
+}
+
+# sockaddr_in6 with a scope: the index of the interface the address is on (net_if_index, or
+# net_nameserver_ipv6's out_scope). A link-local address (fe80::/10) means nothing without one —
+# every interface has its own fe80:: network — and Linux refuses to dial it. 0 is "no scope".
+# Returns the 28-byte struct, or 0 when the allocation is refused or `scope` is not a 32-bit
+# unsigned value. CHANGELOG [6.7.22]
+fn sockaddr_in6_scoped(addr16, port, scope): i64 {
+    if (!_net_scope_ok(scope)) { return 0; }
     var sa = alloc(28);
     if (sa == 0) { return 0; }
-    return _net_sa6_fill(sa, addr16, port);
+    return _net_sa6_fill_scoped(sa, addr16, port, scope);
 }
 
 # Common addresses
@@ -310,6 +341,20 @@ fn _net_wsa_nbio(fd, on): i64 {
     if (syscall(0xF049, fd, 0x8004667E, &v) != 0) { return _net_wsa_err(); }   # FIONBIO
     return 0;
 }
+
+# ws2_32!sendto, resolved once (0 when it cannot be found). No PE reroute takes it, so it is found
+# through GetModuleHandleA / GetProcAddress (0xF013 / 0xF014) and called with callptr —
+# lib/process_win.cyr's `_win_sysdir` shape. ws2_32.dll is already loaded: the caller's
+# _net_wsa_init imports it (the WSAStartup reroute). Two threads racing the first call store the
+# same pointer. CHANGELOG [6.7.21]
+var _net_sendto_p = 0;
+fn _net_wsa_sendto_fn(): i64 {
+    if (_net_sendto_p != 0) { return _net_sendto_p; }
+    var ws = syscall(0xF013, "ws2_32.dll");                    # GetModuleHandleA
+    if (ws == 0) { return 0; }
+    _net_sendto_p = syscall(0xF014, ws, "sendto");             # GetProcAddress
+    return _net_sendto_p;
+}
 #endif
 
 # Send up to `len` bytes on socket `fd`: the count, or -errno.
@@ -322,13 +367,61 @@ fn _net_wsa_nbio(fd, on): i64 {
 fn _net_os_send(fd, buf, len): i64 {
     #ifdef CYRIUS_TARGET_WIN
     if (_win_fd_aliases(fd) == 1) { return 0 - 9; }    # never a descriptor (6.7.16)
-    if (len > 0x7FFFFFFF) { len = 0x7FFFFFFF; }    # send() takes an int length; a short write is legal
-    var n = syscall(0xF047, fd, buf, len, 0);
+    # At most 16 MiB per request (_win_send_chunk): Windows copies a send whole into kernel memory
+    # and refuses one it cannot cover with WSAENOBUFS (-10055) — a send of 1 GiB on a busy box
+    # (measured on cass). A short write is legal. CHANGELOG [6.7.20]
+    var n = syscall(0xF047, fd, buf, _win_send_chunk(len), 0);
     if (n < 0) { return _net_wsa_io_err(); }
     return n;
     #endif
     #ifndef CYRIUS_TARGET_WIN
-    return _fd_write_nosigpipe(fd, buf, len);      # never SIGPIPE on a socket (CYRIUS-2026-0025)
+    # At most 1 GiB per request: Darwin refuses a write(2) over INT_MAX outright (-EINVAL, nothing
+    # sent), so sock_send_all of a buffer over 2 GiB - 1 failed on macOS; a short count is legal
+    # and every caller takes one, as on Windows above. CHANGELOG [6.7.19]
+    return _fd_write_nosigpipe(fd, buf, _io_rw_chunk(len));   # never SIGPIPE on a socket (CYRIUS-2026-0025)
+    #endif
+}
+
+# Send ONE datagram of `len` bytes from `buf` to the address `sa` (`salen` bytes: a sockaddr_in or
+# a sockaddr_in6): the bytes sent, or -errno.
+# A datagram is never split, so there is no per-request chunk here (_io_rw_chunk /
+# _win_send_chunk would cut it in two). Instead a `len` over INT_MAX — a negative one included,
+# a size_t that large — answers -EMSGSIZE with nothing sent, on every target: Linux would clamp
+# it to INT_MAX, Darwin refuses it -EINVAL and Windows' `int len` would wrap.
+# A stream socket never raises SIGPIPE here: MSG_NOSIGNAL on Linux, SO_NOSIGPIPE on macOS, as
+# _fd_write_nosigpipe (CYRIUS-2026-0025). Windows: ws2_32's sendto (the raw sys_sendto there
+# declines with -38). agnos has no BSD datagram socket (udp_socket is Err(1) there): -38.
+# cx: cxvm serves no sendto, so -38 too. CHANGELOG [6.7.21]
+fn _net_os_sendto(fd, buf, len, sa, salen): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return 0 - 38;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (len < 0 || len > 0x7FFFFFFF) { return 0 - _NET_EMSGSIZE; }
+    #ifdef CYRIUS_TARGET_WIN
+    if (_win_fd_aliases(fd) == 1) { return 0 - 9; }    # never a descriptor (6.7.16)
+    var up = _net_wsa_init();
+    if (up < 0) { return up; }
+    var f = _net_wsa_sendto_fn();
+    if (f == 0) { return 0 - 38; }
+    var n = callptr(f, fd, buf, len, 0, sa, salen) & 0xFFFFFFFF;   # an int: only eax is defined
+    if (n == 0xFFFFFFFF) { return _net_wsa_io_err(); }              # SOCKET_ERROR
+    return n;
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    var flags = 0;
+    #ifdef CYRIUS_TARGET_LINUX
+    flags = 0x4000;                                    # MSG_NOSIGNAL: EPIPE, never SIGPIPE
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    var one[8];
+    store64(&one, 1);
+    var r = sys_setsockopt(fd, 0xFFFF, 0x1022, &one, 4);    # SOL_SOCKET, SO_NOSIGPIPE
+    if (r == 0 - 22) { return 0 - 32; }              # EINVAL: shut down both ways -> EPIPE, unsent
+    if (r < 0) { return r; }                         # EBADF, ENOTSOCK: sendto would answer the same
+    #endif
+    return sys_sendto(fd, buf, len, flags, sa, salen);
+    #endif
     #endif
 }
 
@@ -336,13 +429,17 @@ fn _net_os_send(fd, buf, len): i64 {
 fn _net_os_recv(fd, buf, len): i64 {
     #ifdef CYRIUS_TARGET_WIN
     if (_win_fd_aliases(fd) == 1) { return 0 - 9; }    # never a descriptor (6.7.16)
-    if (len > 0x7FFFFFFF) { len = 0x7FFFFFFF; }
+    # recv takes an int length: at most 1 GiB (6.7.19), not the send's 16 MiB — a recv's length is
+    # no kernel demand (_win_send_chunk). CHANGELOG [6.7.20]
+    len = _io_rw_chunk(len);
     var n = syscall(0xF048, fd, buf, len, 0);
     if (n < 0) { return _net_wsa_io_err(); }
     return n;
     #endif
     #ifndef CYRIUS_TARGET_WIN
-    return sys_read(fd, buf, len);                 # agnos: the peer routes a tagged fd to #49
+    # At most 1 GiB per request, as _net_os_send: a read(2) over INT_MAX is -EINVAL on macOS.
+    # CHANGELOG [6.7.19]
+    return sys_read(fd, buf, _io_rw_chunk(len));   # agnos: the peer routes a tagged fd to #49
     #endif
 }
 
@@ -471,6 +568,21 @@ fn _net_os_setopt(fd, level, name, val, vallen): i64 {
     #endif
 }
 
+# getsockopt(fd, level, name, val, lenp): 0 or -errno. `lenp` points to the value's byte length
+# (an int: the low 4 bytes of an 8-byte word), which the OS rewrites with the length it stored.
+# Windows: ws2_32 getsockopt (the 0xF026 reroute, as _net_win_connect_nb's SO_ERROR read). POSIX:
+# getsockopt(2), syscall 55 — renumbered on Mach-O and aarch64 Linux by ESYSXLAT, as
+# net_connect_sa_nb's. CHANGELOG [6.7.21]
+fn _net_os_getopt(fd, level, name, val, lenp): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (_win_fd_aliases(fd) == 1) { return 0 - 9; }    # never a descriptor (6.7.16)
+    return _net_wsa_rc(syscall(0xF026, fd, level, name, val, lenp));
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    return syscall(55, fd, level, name, val, lenp);
+    #endif
+}
+
 # setsockopt with a 4-byte int value `v`, held on the stack (setsockopt copies it in): 0 or
 # -errno. The one body for the int options sock_reuse, sock_reuseport, sock_set_nodelay and the
 # multicast TTL / loop / interface setters each open-coded. CHANGELOG [6.7.18]
@@ -508,7 +620,7 @@ fn _net_set_timeo(fd, opt, secs, usecs): i64 {
     #ifdef CYRIUS_TARGET_WIN
     # Windows takes a DWORD of MILLISECONDS, not a timeval. 0 still means "never time out", so a
     # sub-millisecond remainder rounds UP: 500 us must not become 0 = block forever.
-    if (secs < 0 || usecs < 0) { return 0 - 22; }              # EINVAL, as Linux says for a bad timeval
+    if (secs < 0 || usecs < 0) { return 0 - 22; }              # EINVAL: a DWORD holds neither
     var ms = secs * 1000 + (usecs + 999) / 1000;
     if (ms > 0x7FFFFFFF) { ms = 0x7FFFFFFF; }
     var dw[8];
@@ -532,6 +644,77 @@ fn _net_set_timeo(fd, opt, secs, usecs): i64 {
     #endif
     return _net_os_setopt(fd, SOL_SOCKET, opt, tv, 16);
     #endif
+}
+
+# Read SO_RCVTIMEO / SO_SNDTIMEO (`opt`) back: the timeout in milliseconds, 0 for none, or -errno.
+# Windows stores a DWORD of milliseconds; POSIX a timeval, whose microseconds round UP to a whole
+# millisecond so a set sub-millisecond timeout never reads as 0 ("none"). Linux keeps the timeout
+# in jiffies, so a value reads back rounded up to the tick (500 us is {0, 1000} at HZ 1000).
+# A success that stored fewer bytes than the value's size is no reading: -EINVAL, never 0 ("none").
+# qemu-user (11.1) answers SO_RCVTIMEO / SO_SNDTIMEO so — 0 with a stored length of 0 and nothing
+# written — while the same aarch64 binary reads the timeout on hardware. CHANGELOG [6.7.21]
+fn _net_get_timeo(fd, opt): i64 {
+    var v[16];
+    var vlen[8];
+    memset(&v, 0, 16);
+    #ifdef CYRIUS_TARGET_WIN
+    store64(&vlen, 4);
+    var rw = _net_os_getopt(fd, SOL_SOCKET, opt, &v, &vlen);
+    if (rw < 0) { return rw; }
+    if ((load64(&vlen) & 0xFFFFFFFF) < 4) { return 0 - 10022; }   # WSAEINVAL: nothing stored
+    return load32(&v) & 0xFFFFFFFF;                            # a DWORD of milliseconds
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    store64(&vlen, 16);
+    var r = _net_os_getopt(fd, SOL_SOCKET, opt, &v, &vlen);
+    if (r < 0) { return r; }
+    if ((load64(&vlen) & 0xFFFFFFFF) < 16) { return 0 - 22; }     # EINVAL: no timeval stored
+    var secs = load64(&v);
+    #ifdef CYRIUS_TARGET_MACOS
+    var usecs = load32(&v + 8) & 0xFFFFFFFF;                   # Darwin's tv_usec is an i32
+    #else
+    var usecs = load64(&v + 8);
+    #endif
+    return secs * 1000 + (usecs + 999) / 1000;
+    #endif
+}
+#endif
+
+#ifdef CYRIUS_TARGET_AGNOS
+# agnos: 0 when `fd` is a tagged socket fd, else Linux's answer for it — -EBADF (9) for a negative
+# fd, -ENOTSOCK (88) for any other (sock_bind's refusal). CHANGELOG [6.7.21]
+fn _net_agnos_sock_err(fd): i64 {
+    if (_agnos_is_sock_fd(fd) == 1) { return 0; }
+    if (fd < 0) { return 0 - 9; }
+    return 0 - 88;
+}
+
+# agnos: the deadline in force for tagged socket `fd` from the syscall peer's table `tbl`
+# (_agnos_sock_rcvto_us / _agnos_sock_sndto_us), in milliseconds rounded up — the peer's 30 s
+# default when none was set, never 0 — or _net_agnos_sock_err's refusal. No kernel call.
+# The peer's value is always >= 1 us, so `(t - 1) / 1000 + 1` rounds up with no sum past
+# INT64_MAX: `(t + 999) / 1000` wrapped to a negative "errno" for a timeout set within 999 us of
+# INT64_MAX (the 6.7.21 netsync review). CHANGELOG [6.7.21]
+fn _net_agnos_get_tmo(tbl, fd): i64 {
+    var e = _net_agnos_sock_err(fd);
+    if (e < 0) { return e; }
+    return (_agnos_sock_tmo(tbl, fd) - 1) / 1000 + 1;
+}
+
+# agnos: record a `secs`.`usecs` deadline for tagged socket `fd` in the syscall peer's table `tbl`
+# (0 / 0: back to the peer's 30 s default): 0, _net_agnos_sock_err's refusal for an fd that is no
+# socket, or -EINVAL (22) when `secs` or `usecs` is negative — either one, as the Windows arm
+# (_net_set_timeo) refuses: a mixed-sign pair (1, -1) must not net to a positive timeout — or
+# when secs.usecs is more microseconds than an i64 holds (~292,000 years; the product is never
+# formed, so it cannot wrap to a negative the peer refuses -1, or to a positive it would keep).
+# ⛔ 6.7.21 — WHY. Both failures were the peer's -1 (EPERM), where every other agnos net arm and
+# Linux answer -EBADF / -ENOTSOCK for the fd. CHANGELOG [6.7.21]
+fn _net_agnos_set_tmo(tbl, fd, secs, usecs): i64 {
+    var e = _net_agnos_sock_err(fd);
+    if (e < 0) { return e; }
+    if (secs < 0 || usecs < 0) { return 0 - 22; }
+    if (secs > (0x7FFFFFFFFFFFFFFF - usecs) / 1000000) { return 0 - 22; }
+    return _agnos_sock_set_tmo(tbl, fd, secs * 1000000 + usecs);
 }
 #endif
 
@@ -599,7 +782,7 @@ fn sock_set_recv_timeout(fd, secs, usecs): i64 {
     # like SO_RCVTIMEO. ⚠ secs = usecs = 0 restores the peer's 30 s default rather
     # than meaning "never" as on Linux — an agnos socket read is always bounded.
     # (This was a no-op that ignored `secs` until v6.6.7.) CHANGELOG [6.6.7]
-    return _agnos_sock_set_tmo(&_agnos_sock_rcvto_us, fd, secs * 1000000 + usecs);
+    return _net_agnos_set_tmo(&_agnos_sock_rcvto_us, fd, secs, usecs);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     # A timeval on POSIX, a DWORD of milliseconds on Windows — _net_set_timeo owns the layouts.
@@ -618,14 +801,43 @@ fn sock_set_send_timeout(fd, secs, usecs): i64 {
     # AGNOS has no SO_SNDTIMEO (NSYS_SETSOCKOPT=54 mis-dispatches). The syscall
     # peer's sys_write socket route bounds a STALL with it: sock_send#48 returns 0
     # after ~8 s with no ACK progress, and _agnos_sock_send_all retries until this
-    # deadline, then returns the partial count (or -1); on a kernel with sock_send_dl#109
-    # (agnos 1.57.13) each call is also handed the window left as its ceiling (6.7.11).
-    # secs = usecs = 0 restores the 30 s default. (This comment used to claim a "poll path"
-    # that did not exist and the call ignored `secs`, until v6.6.7.) CHANGELOG [6.6.7]
-    return _agnos_sock_set_tmo(&_agnos_sock_sndto_us, fd, secs * 1000000 + usecs);
+    # deadline, then returns the partial count, or -11 (EAGAIN, like SO_SNDTIMEO) when nothing
+    # was sent — -1 only for a dead conn or no conn (6.7.21's a23); on a kernel with
+    # sock_send_dl#109 (agnos 1.57.13) each call is also handed the window left as its ceiling
+    # (6.7.11). secs = usecs = 0 restores the 30 s default. (This comment used to claim a "poll
+    # path" that did not exist and the call ignored `secs`, until v6.6.7.)
+    # CHANGELOG [6.6.7], [6.7.21]
+    return _net_agnos_set_tmo(&_agnos_sock_sndto_us, fd, secs, usecs);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     return _net_set_timeo(fd, SO_SNDTIMEO, secs, usecs);
+    #endif
+}
+
+# The receive timeout (SO_RCVTIMEO) socket `fd` has, in milliseconds: 0 when none is set (a
+# blocking read waits for ever), or a negative errno (an fd that is not a socket: -ENOTSOCK). A
+# timeout set with sock_set_recv_timeout reads back rounded UP to a whole millisecond — never 0 for
+# a set sub-millisecond one — and on Linux up to the kernel's tick (1 ms at HZ 1000, 4 ms at 250).
+# agnos: the deadline the syscall peer enforces, so 30,000 (its default) when none was set, never 0
+# — an agnos socket read is always bounded. CHANGELOG [6.7.21]
+fn sock_get_recv_timeout(fd): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return _net_agnos_get_tmo(&_agnos_sock_rcvto_us, fd);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return _net_get_timeo(fd, SO_RCVTIMEO);
+    #endif
+}
+
+# The send timeout (SO_SNDTIMEO) socket `fd` has, in milliseconds: 0 when none is set, or a
+# negative errno — sock_get_recv_timeout's contract, for the send side (agnos: 30,000 when none
+# was set). CHANGELOG [6.7.21]
+fn sock_get_send_timeout(fd): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return _net_agnos_get_tmo(&_agnos_sock_sndto_us, fd);
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    return _net_get_timeo(fd, SO_SNDTIMEO);
     #endif
 }
 
@@ -678,9 +890,10 @@ fn sock_bind(fd, addr, port) : Result {
     return Ok(0);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    var sa = sockaddr_in(addr, port);
-    if (sa == 0) { return Err(12); }             # ENOMEM: the address was never built
-    var r = _net_os_bind(fd, sa, 16);
+    # The sockaddr_in is on the stack: a bind allocates nothing (sockaddr_in()'s alloc(16) kept 16
+    # bytes of the no-free heap per call, so a server retrying a busy port grew). CHANGELOG [6.7.21]
+    var sa[16];
+    var r = _net_os_bind(fd, _net_sa4_fill(&sa, addr, port), 16);
     if (r < 0) { return Err(0 - r); }
     return Ok(0);
     #endif
@@ -773,15 +986,17 @@ fn sock_connect(fd, addr, port) : Result {
         if (fd < 0) { return Err(9); }             # EBADF for a negative fd,
         return Err(88);                            # ENOTSOCK for any other
     }
+    if (_agnos_sock_in_use(fd) == 1) { return Err(106); }   # EISCONN, as sys_connect. CHANGELOG [6.7.22]
     var conn = sys_sock_connect(_agnos_bswap32(addr), port, 0);
     if (conn < 0) { return Err(1); }
     _agnos_sock_bind(fd, conn);
     return Ok(0);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    var sa = sockaddr_in(addr, port);
-    if (sa == 0) { return Err(12); }             # ENOMEM: the address was never built
-    var r = _net_os_connect(fd, sa, 16);
+    # The sockaddr_in is on the stack, as sock_bind's: a connect allocates nothing (it kept a
+    # 16-byte sockaddr_in() of the no-free heap per call). CHANGELOG [6.7.21]
+    var sa[16];
+    var r = _net_os_connect(fd, _net_sa4_fill(&sa, addr, port), 16);
     if (r < 0) { return Err(0 - r); }
     return Ok(0);
     #endif
@@ -812,6 +1027,38 @@ fn sock_send_all(fd, buf, len): i64 {
         off += n;
     }
     return len;
+}
+
+# Send ONE datagram: `len` bytes from `buf` to the IPv4 `addr` (packed, network byte order — the
+# sock_connect form) and host-order `port`, on socket `fd`, which needs no connect (a udp_socket
+# that was never bound is given an ephemeral port by its first send). Returns the bytes sent —
+# all of `len`: a datagram is never split — or -errno: -EMSGSIZE for a datagram the socket cannot
+# carry, a `len` over INT_MAX (or negative) included, with nothing sent; -EAGAIN when a
+# non-blocking socket would block or SO_SNDTIMEO expires; -38 on agnos and cx. No Result box (as
+# sock_send_all) and the sockaddr is on the stack, so nothing is allocated.
+# ⛔ WHY: lib/net sent only on a connected socket. An mDNS one-shot query (RFC 6762 §5.1: one
+# unconnected socket sends to 224.0.0.251:5353 and reads the unicast answer, which comes from the
+# responder's own address) reached for the raw sys_sendto and the private _net_sa4_fill, and on
+# Windows, where sys_sendto declines with -38, could not send it at all
+# (issues/archived/2026-12-08-net-has-no-public-sendto.md). CHANGELOG [6.7.21]
+fn sock_sendto(fd, buf, len, addr, port): i64 {
+    var sa[16];   # 16-byte sockaddr_in
+    return _net_os_sendto(fd, buf, len, _net_sa4_fill(&sa, addr, port), 16);
+}
+
+# sock_sendto's IPv6 twin, on an AF_INET6 socket: `addr16` points to the 16-byte address (network
+# byte order), `port` is host-order. The same answers. CHANGELOG [6.7.21]
+fn sock_sendto6(fd, buf, len, addr16, port): i64 {
+    return sock_sendto6_scoped(fd, buf, len, addr16, port, 0);
+}
+
+# sock_sendto6 to an address on the interface with index `scope` (see sockaddr_in6_scoped): a
+# link-local peer, or a link-local multicast group (ff02::fb). The same answers, and -EINVAL (22)
+# with nothing sent for a `scope` that is not a 32-bit unsigned value. CHANGELOG [6.7.22]
+fn sock_sendto6_scoped(fd, buf, len, addr16, port, scope): i64 {
+    if (!_net_scope_ok(scope)) { return 0 - 22; }
+    var sa[28];   # 28-byte sockaddr_in6
+    return _net_os_sendto(fd, buf, len, _net_sa6_fill_scoped(&sa, addr16, port, scope), 28);
 }
 
 # Receive data from socket. Returns Result(bytes_read).
@@ -983,13 +1230,17 @@ fn net_set_multicast_if(fd, iface): i64 {
 #     shape as `sockaddr_in`'s addr field — `1 | (1<<8) |
 #     (1<<16) | (1<<24)` for 1.1.1.1).
 #   - `port` is host-byte-order; we swap it for the wire.
-#   - `timeout_ms` is the poll timeout. `0` = non-blocking
-#     poll (returns immediately); `-1` = block forever.
+#   - `timeout_ms` bounds the wait for the connect. `0` =
+#     one look (returns immediately); `< 0` (or above
+#     10^12, ~31 years) = no limit. A signal handler that
+#     interrupts the wait (-EINTR) does not end it: it waits
+#     again for what is left (6.7.19, _net_wait_ms).
 #
 # Returns:
 #   - 0 on connected (peer SYN-ACK'd within timeout).
-#   - `_NET_CONN_NB_TIMEOUT` (-2) on poll timeout (peer
-#     reachable enough to not RST, but didn't ACK in time).
+#   - `_NET_CONN_NB_TIMEOUT` (-2) when `timeout_ms` passed
+#     first (peer reachable enough to not RST, but didn't
+#     ACK in time).
 #   - `_NET_CONN_NB_ERR` (-1) on fcntl/connect/getsockopt
 #     failure (peer RST, route unreachable, etc.).
 #
@@ -999,8 +1250,8 @@ fn net_set_multicast_if(fd, iface): i64 {
 # the duplicated-twice version always got slightly wrong;
 # centralizing here makes it impossible to skip.
 #
-# Uses the Linux-x86_64 syscall numbers (fcntl=72, poll=7, getsockopt=55,
-# connect=42). On Mach-O these are translated to BSD by the backend SYSXLAT
+# Uses the Linux-x86_64 syscall numbers (fcntl=72, poll=7 — fd_wait_ready's since
+# 6.7.19 —, getsockopt=55, connect=42). On Mach-O these are translated to BSD by the backend SYSXLAT
 # (ESYSXLAT / EMACHO_SYSXLAT: 72→92, 7→230, 55→118, 42→98) — v6.0.59; v6.2.10
 # added the matching aarch64-Linux ESYSXLAT renumbers (socket 41→198, connect
 # 42→203, fcntl 72→25, poll 7→ppoll 73 w/ timespec shift, …), without which the
@@ -1015,6 +1266,50 @@ const _NET_CONN_NB_OK = 0;
 const _NET_CONN_NB_ERR = 0 - 1;
 const _NET_CONN_NB_TIMEOUT = 0 - 2;
 
+# A wait over this many milliseconds (10^12, about 31 years) has no limit: the deadline arithmetic
+# in _net_wait_ms stays inside an i64.
+const _NET_WAIT_MS_MAX = 1000000000000;
+
+# Wait until `fd` is readable (`want_write` == 0) or writable, or until `ms` milliseconds pass (0:
+# one look, no wait; < 0 or above _NET_WAIT_MS_MAX: no limit). Returns 1 ready (an error or a
+# hang-up included: the call that follows reports it), 0 when the time passed, or the wait's own
+# negative error (agnos: -38 on a kernel before 1.57.18). An interrupted (-EINTR) or early wake waits
+# again for what is left of `ms`, measured on the monotonic clock. The one wait under it is
+# fd_wait_ready: poll on Linux and macOS, WSAPoll on Windows. On agnos it is what fd_wait_ready is
+# built on, epoll_wait#21, and "ready" is its event mask (> 0), from which net_connect_nb tells a
+# connect that was refused: agnos has no SO_ERROR to ask. CHANGELOG [6.7.22]
+# ⛔ 6.7.19 (issues/archived/2026-12-08-native-tls-io-and-nb-connect-fail-on-eintr.md) — WHY. poll(2) is
+# never restarted after a signal handler, SA_RESTART or not, and net_connect_sa_nb made one raw
+# poll and read its -EINTR as a failed connect (_NET_CONN_NB_ERR) while the connect was still on
+# its way. That poll also took `timeout_ms` as a C int: 2^32 + 300 waited 300 ms. ws.cyr's
+# ws_recv_frame_timeout waits through this too. CHANGELOG [6.7.19]
+fn _net_wait_ms(fd, want_write, ms): i64 {
+    var lim = ms;
+    if (lim > _NET_WAIT_MS_MAX) { lim = 0 - 1; }
+    var dl = 0;
+    if (lim > 0) { dl = clock_now_ns() + lim * 1000000; }
+    var left = lim;
+    while (1 == 1) {
+        #ifdef CYRIUS_TARGET_AGNOS
+        var r = _agnos_fd_wait(fd, want_write, left);
+        if (r > 0) { return r; }
+        #endif
+        #ifndef CYRIUS_TARGET_AGNOS
+        var r = fd_wait_ready(fd, want_write, left);
+        if (r > 0) { return 1; }
+        #endif
+        if (r < 0 && r != 0 - 4) { return r; }
+        if (lim == 0) {
+            if (r == 0) { return 0; }
+        } elif (lim > 0) {
+            var rem = dl - clock_now_ns();
+            if (rem <= 0) { return 0; }
+            left = (rem + 999999) / 1000000;
+        }
+    }
+    return 0;
+}
+
 # Non-blocking TCP connect with bounded timeout. See top-of-fn
 # block above for full contract; returns 0 on connected,
 # `_NET_CONN_NB_TIMEOUT` (-2) on poll timeout,
@@ -1024,17 +1319,40 @@ const _NET_CONN_NB_TIMEOUT = 0 - 2;
 # happens there, not inline here.
 fn net_connect_nb(fd, addr, port, timeout_ms): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
-    # AGNOS has no non-blocking connect — sock_connect(#47) blocks ~8s (kernel-
-    # fixed) polling for the SYN-ACK, itself a bounded-timeout connect. The
-    # fcntl/poll/getsockopt/connect dance below is Linux-only (syscalls
-    # 72/7/55/42, absent from the agnos ABI), so route to the blocking #47 path;
-    # timeout_ms is advisory here. 0 connected, _NET_CONN_NB_ERR on full/timeout/RST — and on an
-    # fd that is not a tagged socket fd, BEFORE #47 (its conn would leak). CHANGELOG [6.7.12]
+    # The fcntl/poll/getsockopt/connect dance below is Linux-only (syscalls 72/7/55/42, absent from
+    # the agnos ABI). agnos 1.57.18's sock_connect#47 sends the SYN and answers the conn id at once;
+    # the wait for EPOLLOUT is bounded by timeout_ms, EPOLLERR / EPOLLHUP is a refusal, and a conn that
+    # did not connect is closed (#50) with the fd left as tcp_socket made it. ⛔ Not #47 with
+    # timeout_ms as its own deadline: that answers -1 both for a refusal and for the time running out.
+    # That form serves only a process with no fd left for the wait's epoll instance (a tagged socket takes
+    # none, so a connect works there): asked BEFORE the SYN goes out, and the clock then tells the two
+    # apart. 0 would not wait at all, so one look is 1 ms.
+    # An older kernel's #47 blocks ~8 s, whatever timeout_ms says: 0, or _NET_CONN_NB_ERR for every
+    # failure (timeout_ms was advisory on every kernel until 6.7.22). An fd that is not a tagged socket
+    # fd is refused BEFORE #47 (its conn would leak). CHANGELOG [6.7.12] [6.7.22]
     if (_agnos_is_sock_fd(fd) == 0) { return _NET_CONN_NB_ERR; }
-    var aconn = sys_sock_connect(_agnos_bswap32(addr), port, 0);
+    if (_agnos_sock_in_use(fd) == 1) { return _NET_CONN_NB_ERR; }   # EISCONN: connected or listening
+    var nb = _agnos_has_1718();
+    var aconn = 0 - 1;
+    if (nb == 1 && _agnos_ep_inst() < 0) {
+        var own = timeout_ms;
+        if (own == 0) { own = 1; }
+        var at0 = clock_now_ms();
+        aconn = sys_sock_connect_dl(_agnos_bswap32(addr), port, 0, own);
+        if (aconn >= 0) { _agnos_sock_bind(fd, aconn); return _NET_CONN_NB_OK; }
+        if (timeout_ms >= 0 && clock_now_ms() - at0 >= timeout_ms) { return _NET_CONN_NB_TIMEOUT; }
+        return _NET_CONN_NB_ERR;
+    }
+    if (nb == 1) { aconn = sys_sock_connect_dl(_agnos_bswap32(addr), port, 0, 0); }
+    else { aconn = sys_sock_connect(_agnos_bswap32(addr), port, 0); }
     if (aconn < 0) { return _NET_CONN_NB_ERR; }
     _agnos_sock_bind(fd, aconn);
-    return _NET_CONN_NB_OK;
+    if (nb == 0) { return _NET_CONN_NB_OK; }
+    var am = _net_wait_ms(fd, 1, timeout_ms);
+    if (am > 0 && (am & (EPOLLERR | EPOLLHUP)) == 0) { return _NET_CONN_NB_OK; }
+    _agnos_sock_unbind(fd);
+    if (am == 0) { return _NET_CONN_NB_TIMEOUT; }
+    return _NET_CONN_NB_ERR;
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
     # The sockaddr_in is on the stack (no alloc — net_connect_nb runs from regression / probe
@@ -1050,7 +1368,8 @@ fn net_connect_nb(fd, addr, port, timeout_ms): i64 {
 # bytes) — the generic core of net_connect_nb, also used by net_connect_nb6 and
 # composable by consumers that build their own sockaddr (e.g. sandhi's IPv6
 # path, retiring its hand-rolled Linux-only fcntl/poll dance). Sets O_NONBLOCK,
-# connect()s, polls POLLOUT for `timeout_ms` on EINPROGRESS, reads back SO_ERROR,
+# connect()s, waits for writability for `timeout_ms` on EINPROGRESS (_net_wait_ms:
+# an interrupted wait waits again for what is left — 6.7.19), reads back SO_ERROR,
 # and restores blocking mode on every exit path. Returns _NET_CONN_NB_OK /
 # _NET_CONN_NB_TIMEOUT / _NET_CONN_NB_ERR. Syscall numbers (72/42/7/55) are
 # Mach-O-translated by the backend SYSXLAT; the opt VALUES come from the
@@ -1077,11 +1396,7 @@ fn net_connect_sa_nb(fd, sa, salen, timeout_ms): i64 {
     if (cr == 0) {
         result = _NET_CONN_NB_OK;                           # immediate (localhost)
     } elif (cr == 0 - _NET_EINPROGRESS) {
-        var pfd[8];
-        store32(&pfd,     fd);
-        store16(&pfd + 4, 4);                               # POLLOUT
-        store16(&pfd + 6, 0);                               # revents
-        var pr = syscall(7, &pfd, 1, timeout_ms);           # poll
+        var pr = _net_wait_ms(fd, 1, timeout_ms);           # POLLOUT; -EINTR waits again (6.7.19)
         if (pr > 0) {
             # 6.6.20: connected only when getsockopt itself succeeded AND read 0 — the
             # buffer is primed non-zero, as the Windows arm's is. It was primed 0 with the
@@ -1105,11 +1420,15 @@ fn net_connect_sa_nb(fd, sa, salen, timeout_ms): i64 {
 }
 
 #ifdef CYRIUS_TARGET_WIN
-# net_connect_sa_nb on Windows: FIONBIO on, connect, WSAPoll for writability, SO_ERROR, FIONBIO
-# off on every exit path (the socket is always left BLOCKING — Windows cannot read FIONBIO back,
-# so there is no prior state to restore; see sock_set_nonblocking). Same sentinels.
+# net_connect_sa_nb on Windows: FIONBIO on, connect, WSAPoll for writability (_net_wait_ms, whose
+# fd_wait_ready is WSAPoll here), SO_ERROR, FIONBIO off on every exit path (the socket is always
+# left BLOCKING — Windows cannot read FIONBIO back, so there is no prior state to restore; see
+# sock_set_nonblocking). Same sentinels.
 # ⚠ WSAPoll before Windows 10 2004 does not report a REFUSED non-blocking connect: it waits out
 # the timeout, so on those builds a refusal reads as _NET_CONN_NB_TIMEOUT. CHANGELOG [6.6.11]
+# ⛔ 6.7.19 — WHY _net_wait_ms. The raw WSAPoll took `timeout_ms` as a C int: 2^32 + 100 waited
+# 100 ms, so a connect refused after Windows' ~2 s of SYN retries read as a TIMEOUT. The deadline
+# loop bounds any value, as on Linux and macOS. CHANGELOG [6.7.19]
 fn _net_win_connect_nb(fd, sa, salen, timeout_ms): i64 {
     if (_win_fd_aliases(fd) == 1) { return _NET_CONN_NB_ERR; }   # never a descriptor (6.7.16)
     if (_net_wsa_nbio(fd, 1) != 0) { return _NET_CONN_NB_ERR; }
@@ -1118,12 +1437,7 @@ fn _net_win_connect_nb(fd, sa, salen, timeout_ms): i64 {
     if (cr == 0) {
         result = _NET_CONN_NB_OK;
     } elif (cr == 0 - _NET_EINPROGRESS) {                   # WSAEWOULDBLOCK: under way
-        var pfd[16];                                        # WSAPOLLFD { SOCKET, short, short }
-        store64(&pfd, fd);
-        store16(&pfd + 8, 0x10);                            # POLLWRNORM (Windows' POLLOUT)
-        store16(&pfd + 10, 0);
-        store32(&pfd + 12, 0);
-        var pr = syscall(0xF04A, &pfd, 1, timeout_ms);      # WSAPoll
+        var pr = _net_wait_ms(fd, 1, timeout_ms);           # WSAPoll, POLLWRNORM (6.7.19)
         if (pr > 0) {
             var sb[8];
             var slen[8];
@@ -1147,12 +1461,20 @@ fn _net_win_connect_nb(fd, sa, salen, timeout_ms): i64 {
 # and delegates to net_connect_sa_nb. AGNOS is IPv4-only → fail closed. Returns the
 # same _NET_CONN_NB_* sentinels.
 fn net_connect_nb6(fd, addr16, port, timeout_ms): i64 {
+    return net_connect_nb6_scoped(fd, addr16, port, 0, timeout_ms);
+}
+
+# net_connect_nb6 to an address on the interface with index `scope` (see sockaddr_in6_scoped).
+# The same answers; a `scope` that is not a 32-bit unsigned value is _NET_CONN_NB_ERR.
+# CHANGELOG [6.7.22]
+fn net_connect_nb6_scoped(fd, addr16, port, scope, timeout_ms): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return _NET_CONN_NB_ERR;
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
+    if (!_net_scope_ok(scope)) { return _NET_CONN_NB_ERR; }
     var sa[28];   # 28-byte sockaddr_in6
-    return net_connect_sa_nb(fd, _net_sa6_fill(&sa, addr16, port), 28, timeout_ms);
+    return net_connect_sa_nb(fd, _net_sa6_fill_scoped(&sa, addr16, port, scope), 28, timeout_ms);
     #endif
 }
 
@@ -1241,6 +1563,97 @@ fn net_parse_ipv4(s): i64 {
     return addr | (cur << 24);
 }
 
+# Parse an IPv6 literal in RFC 4291 §2.2 text form ("2001:db8::1", "::1", "::ffff:1.2.3.4") into
+# the 16 network-order bytes at `out16`. Returns 0, or -1 for anything else, with `out16` left as
+# it was: a group of no or over four hex digits, a second "::", a trailing ':', a dotted quad
+# net_parse_ipv4 would refuse, brackets ("[::1]"), or a zone ("fe80::1%eth0" — split at the '%' and
+# give the rest to net_if_index, as net_nameserver_ipv6 does). One parser with the TLS host check
+# (_tn_parse_ipv6). CHANGELOG [6.7.22]
+fn net_parse_ipv6(text, out16): i64 {
+    if (text == 0) { return 0 - 1; }
+    return _net_parse_ipv6_n(text, strlen(text), out16);
+}
+
+# net_parse_ipv6 of text[0..n).
+fn _net_parse_ipv6_n(text, n, out16): i64 {
+    var b[16];                                  # _tn_parse_ipv6 clears its output before it reads
+    if (_tn_parse_ipv6(text, n, &b) != 16) { return 0 - 1; }
+    memcpy(out16, &b, 16);
+    return 0;
+}
+
+# The index of the interface a zone names, for the _scoped verbs: `name` is an interface name
+# ("eth0", "lo0") or, when no interface has that name, a decimal index ("2", no leading zero).
+# Returns 1 .. 4294967295, or -1. A decimal index is not looked up. Names are found on Linux and
+# macOS; Windows writes its zones as indexes and agnos has no IPv6, so a name is -1 there.
+# CHANGELOG [6.7.22]
+fn net_if_index(name): i64 {
+    if (name == 0) { return 0 - 1; }
+    var n = strlen(name);
+    if (n == 0) { return 0 - 1; }
+    if (n < 16) {                               # IFNAMSIZ, the NUL included, on both systems
+        var ix = _net_if_index_os(name, n);
+        if (ix > 0) { return ix; }
+    }
+    if (n > 10 || load8(name) == 48) { return 0 - 1; }
+    var v = 0;
+    var i = 0;
+    while (i < n) {
+        var c = load8(name + i);
+        if (c < 48 || c > 57) { return 0 - 1; }
+        v = v * 10 + (c - 48);
+        i += 1;
+    }
+    if (v > 0xFFFFFFFF) { return 0 - 1; }
+    return v;
+}
+
+# The index of the interface named name[0..n) (1 <= n <= 15), or 0 when there is none.
+fn _net_if_index_os(name, n): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    # struct ifreq: the name in 16 bytes, then a union whose ifr_ifindex is an int @16; 40 bytes.
+    var ifr[40];
+    memset(&ifr, 0, 40);
+    memcpy(&ifr, name, n);
+    var fd = _net_os_socket(SOCK_DGRAM);
+    if (fd < 0) { return 0; }
+    var r = sys_ioctl(fd, 0x8933, &ifr);        # SIOCGIFINDEX
+    sys_close(fd);
+    if (r < 0) { return 0; }
+    return load32(&ifr + 16) & 0xFFFFFFFF;
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    # Darwin has no SIOCGIFINDEX. net/if_mib.h's per-interface table is the by-index read without a
+    # heap buffer: {CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFDATA, index, IFDATA_GENERAL} gives a
+    # struct ifmibdata (180 bytes) that starts with the 16-byte name, -ENOENT for an index whose
+    # interface is gone, and {.., IFMIB_SYSTEM, IFMIB_IFCOUNT} the highest index.
+    var mib[24];                                # six 32-bit ints
+    store32(&mib, 4);
+    store32(&mib + 4, 18);
+    store32(&mib + 8, 0);
+    store32(&mib + 12, 1);
+    store32(&mib + 16, 1);
+    var count[8];
+    var len[8];
+    store64(&count, 0);
+    store64(&len, 4);
+    if (syscall(SYS_SYSCTL, &mib, 5, &count, &len, 0, 0) < 0) { return 0; }
+    store32(&mib + 12, 2);
+    store32(&mib + 20, 1);
+    var row[512];
+    var ix = 1;
+    while (ix <= load64(&count)) {
+        store32(&mib + 16, ix);
+        store64(&len, 512);
+        if (syscall(SYS_SYSCTL, &mib, 6, &row, &len, 0, 0) == 0) {
+            if (load64(&len) > 16 && load8(&row + n) == 0 && memeq(&row, name, n) == 1) { return ix; }
+        }
+        ix += 1;
+    }
+    #endif
+    return 0;
+}
+
 # Length of a host name without its one optional trailing dot ("a.b." is "a.b").
 fn _net_name_len(s): i64 {
     var n = strlen(s);
@@ -1264,10 +1677,17 @@ fn _net_name_ieq(a, alen, b, blen): bool {
 }
 
 # True for `localhost` and every `*.localhost` name, any case, trailing dot or not. RFC 6761 §6.3:
-# these always mean the loopback address and are never sent to a DNS server.
-fn _net_is_localhost(host): bool {
+# these always mean the loopback address and are never sent to a DNS server. Public since 6.7.22
+# (sandhi called the private name). CHANGELOG [6.7.22]
+fn net_is_localhost(host): bool {
+    if (host == 0) { return false; }
     var n = _net_name_len(host);
     return _net_name_ieq(host, n, "localhost", 9) || (n > 10 && _net_name_ieq(host + n - 10, 10, ".localhost", 10));
+}
+
+# net_is_localhost's private name until 6.7.22, kept while a vendored sandhi calls it.
+fn _net_is_localhost(host): bool {
+    return net_is_localhost(host);
 }
 
 # Index of the first byte at or after `i` in line[0..n) that is not a space or tab.
@@ -1293,10 +1713,55 @@ fn _net_field_ipv4(line, i, e): i64 {
     return net_parse_ipv4(&tok);
 }
 
-# One configuration line. `want` == 0: a resolv.conf `nameserver A.B.C.D` line gives its
-# address. Otherwise: a hosts(5) line `A.B.C.D name alias...` gives A.B.C.D when `want` is one
-# of its names. Everything from `#` on is a comment. Returns the address or -1.
-fn _net_conf_line(line, n, want): i64 {
+# Parse line[i..e) as an IPv6 literal with an optional zone ("fe80::1%eth0") into the 16 bytes at
+# `out16` and the zone's interface index (0: no zone) into the 8-byte slot at `out_scope`. 0, or -1
+# with both left as they were. A zone no interface answers to is -1: without it the address cannot
+# be dialled. With `out_scope` 0 the caller has nowhere to carry a zone, so one is -1 too.
+fn _net_field_ipv6(line, i, e, out16, out_scope): i64 {
+    var z = i;
+    while (z < e && load8(line + z) != 37) { z += 1; }      # '%'
+    var scope = 0;
+    if (z < e) {
+        var zn = e - z - 1;
+        if (out_scope == 0 || zn > 15) { return 0 - 1; }
+        var tok[16];
+        memcpy(&tok, line + z + 1, zn);
+        store8(&tok + zn, 0);
+        scope = net_if_index(&tok);
+        if (scope < 0) { return 0 - 1; }
+    }
+    if (_net_parse_ipv6_n(line + i, z - i, out16) != 0) { return 0 - 1; }
+    if (out_scope != 0) { store64(out_scope, scope); }
+    return 0;
+}
+
+# The address field line[i..e) in the family the scan wants. `out16` == 0: IPv4, the packed
+# address. Otherwise IPv6: 0, with the address and its scope written (_net_field_ipv6). -1 when the
+# field is not that family's literal.
+fn _net_field_addr(line, i, e, out16, out_scope): i64 {
+    if (out16 == 0) { return _net_field_ipv4(line, i, e); }
+    return _net_field_ipv6(line, i, e, out16, out_scope);
+}
+
+# Whether the hosts(5) line line[0..n) lists `want` among the names that start at or after `i`.
+fn _net_line_names(line, n, i, want): bool {
+    var wlen = _net_name_len(want);
+    i = _net_skip_ws(line, n, i);
+    while (i < n && load8(line + i) != 35) {
+        var e = _net_field_end(line, n, i);
+        var flen = e - i;
+        if (flen > 0 && load8(line + e - 1) == 46) { flen -= 1; }
+        if (_net_name_ieq(line + i, flen, want, wlen)) { return true; }
+        i = _net_skip_ws(line, n, e);
+    }
+    return false;
+}
+
+# One configuration line. `want` == 0: a resolv.conf `nameserver ADDRESS` line gives its address.
+# Otherwise: a hosts(5) line `ADDRESS name alias...` gives its address when `want` is one of its
+# names. Everything from `#` on is a comment. An address of the other family is no match. Returns
+# _net_field_addr's answer (`out16` picks the family), or -1.
+fn _net_conf_line_fam(line, n, want, out16, out_scope): i64 {
     var i = _net_skip_ws(line, n, 0);
     var e = _net_field_end(line, n, i);
     if (e == i) { return 0 - 1; }
@@ -1304,26 +1769,24 @@ fn _net_conf_line(line, n, want): i64 {
         if (e - i != 10) { return 0 - 1; }
         if (memeq(line + i, "nameserver", 10) != 1) { return 0 - 1; }
         i = _net_skip_ws(line, n, e);
-        return _net_field_ipv4(line, i, _net_field_end(line, n, i));
-    }
-    var addr = _net_field_ipv4(line, i, e);
-    if (addr == 0 - 1) { return 0 - 1; }
-    var wlen = _net_name_len(want);
-    i = _net_skip_ws(line, n, e);
-    while (i < n && load8(line + i) != 35) {
         e = _net_field_end(line, n, i);
-        var flen = e - i;
-        if (flen > 0 && load8(line + e - 1) == 46) { flen -= 1; }
-        if (_net_name_ieq(line + i, flen, want, wlen)) { return addr; }
-        i = _net_skip_ws(line, n, e);
+    } elif (!_net_line_names(line, n, e, want)) {
+        return 0 - 1;
     }
-    return 0 - 1;
+    return _net_field_addr(line, i, e, out16, out_scope);
 }
 
-# Scan a configuration file line by line (see _net_conf_line for `want`) and return the first
-# address it yields, or -1. Streams in 1 KiB reads, so a large blocklist-style hosts file costs
-# no heap; a line longer than 1 KiB is skipped whole rather than read truncated.
-fn _net_conf_scan(path, want): i64 {
+# _net_conf_line_fam for IPv4: the packed address, or -1.
+fn _net_conf_line(line, n, want): i64 {
+    return _net_conf_line_fam(line, n, want, 0, 0);
+}
+
+# Scan a configuration file line by line (see _net_conf_line_fam for `want`, `out16` and
+# `out_scope`) and return the first answer that is not -1, or -1. Streams in 1 KiB reads, so a
+# large blocklist-style hosts file costs no heap; a line longer than 1 KiB is skipped whole rather
+# than read truncated. One loop for both families since 6.7.22. CHANGELOG [6.7.22]
+fn _net_conf_scan_fam(path, want, out16, out_scope): i64 {
+    if (path == 0) { return 0 - 1; }
     var fd = file_open(path, 0, 0);
     if (fd < 0) { return 0 - 1; }
     var chunk[1024];
@@ -1336,13 +1799,13 @@ fn _net_conf_scan(path, want): i64 {
         var n = file_read(fd, &chunk, 1024);
         if (n <= 0) {
             go = 0;
-            if (ll > 0 && over == 0) { found = _net_conf_line(&line, ll, want); }
+            if (ll > 0 && over == 0) { found = _net_conf_line_fam(&line, ll, want, out16, out_scope); }
         } else {
             var i = 0;
             while (i < n && found == 0 - 1) {
                 var c = load8(&chunk + i);
                 if (c == 10) {
-                    if (over == 0) { found = _net_conf_line(&line, ll, want); }
+                    if (over == 0) { found = _net_conf_line_fam(&line, ll, want, out16, out_scope); }
                     ll = 0;
                     over = 0;
                 } elif (ll < 1024) {
@@ -1358,6 +1821,50 @@ fn _net_conf_scan(path, want): i64 {
     }
     file_close(fd);
     return found;
+}
+
+# net_hosts_ipv4 / net_nameserver_ipv4 as one private fn until 6.7.22 (`want` == 0: the nameserver
+# scan), kept while a vendored sandhi calls it.
+fn _net_conf_scan(path, want): i64 {
+    return _net_conf_scan_fam(path, want, 0, 0);
+}
+
+# ── The resolver's files, by path (public since 6.7.22) ──
+#
+# Each takes the file's path from the caller and has no default.
+# ⛔ On Windows a rooted path is DRIVE-RELATIVE and any local user may create C:\etc: never pass
+# "/etc/hosts" or "/etc/resolv.conf" there (CYRIUS-2026-0012) — net_resolve_ipv4 asks the system
+# resolver instead. CHANGELOG [6.7.22]
+
+# The address of the first hosts(5) line at `path` that is an IPv4 one and lists `host` (any case,
+# one trailing dot ignored): packed, network byte order, as net_parse_ipv4. -1 when none does.
+fn net_hosts_ipv4(path, host): i64 {
+    if (host == 0) { return 0 - 1; }
+    if (_net_name_len(host) == 0) { return 0 - 1; }
+    return _net_conf_scan_fam(path, host, 0, 0);
+}
+
+# net_hosts_ipv4's IPv6 twin: the address into the 16 bytes at `out16` and, in the 8-byte slot at
+# `out_scope`, the index of the interface its zone names ("fe80::1%lo0"; 0: no zone). Returns 0, or
+# -1 with both left as they were. `out_scope` may be 0: a line with a zone is then passed over.
+fn net_hosts_ipv6(path, host, out16, out_scope): i64 {
+    if (host == 0 || out16 == 0) { return 0 - 1; }
+    if (_net_name_len(host) == 0) { return 0 - 1; }
+    return _net_conf_scan_fam(path, host, out16, out_scope);
+}
+
+# The first IPv4 `nameserver` of the resolv.conf(5) file at `path`, packed, or -1 when it lists
+# none (an IPv6 one is passed over).
+fn net_nameserver_ipv4(path): i64 {
+    return _net_conf_scan_fam(path, 0, 0, 0);
+}
+
+# The first IPv6 `nameserver` of the resolv.conf(5) file at `path`, as net_hosts_ipv6 answers: 0
+# with the address and its scope written, or -1. A nameserver whose zone names no interface of this
+# machine is passed over, as is any zone when `out_scope` is 0.
+fn net_nameserver_ipv6(path, out16, out_scope): i64 {
+    if (out16 == 0) { return 0 - 1; }
+    return _net_conf_scan_fam(path, 0, out16, out_scope);
 }
 
 # A 16-bit DNS transaction id from the kernel CSPRNG — a guessable id is what lets an off-path
@@ -1485,6 +1992,55 @@ fn _net_dns_answer(r, n, q, qlen): i64 {
     return 0 - 1;
 }
 
+# One datagram from the non-blocking socket `fd` into r[0, 512): its length, or -errno.
+fn _net_dns_recv(fd, r): i64 {
+    var n = _net_os_recv(fd, r, 512);
+    #ifdef CYRIUS_TARGET_WIN
+    # A datagram longer than the buffer: Windows fills the buffer and answers WSAEMSGSIZE, where
+    # POSIX cuts it and answers 512. A stray one must not end the wait on either.
+    if (n == 0 - _NET_EMSGSIZE) { return 512; }
+    #endif
+    return n;
+}
+
+# Send the query q[0, qlen) on `fd` — a non-blocking datagram socket connected to the nameserver —
+# and wait for its reply: the first A address, or a negative number. Two sends at most, each waited
+# on for 2 s from its send; with a bound `ms` >= 0 both are over by `ms`, and the first gives way at
+# half of it, so that a lost query is asked again however short the bound.
+# ⛔ The clock ends a wait, never a datagram: each read used to wait its own 2 s, so a stray datagram
+# every 1.9 s held a lookup for 30 s, and an EMPTY datagram or a signal handler ended the try.
+# Eight strays still end one (each is a guess at the transaction id). CHANGELOG [6.7.22]
+fn _net_dns_exchange(fd, q, qlen, ms): i64 {
+    var r[512];
+    var t0 = clock_now_ns();
+    var found = 0 - 2;
+    var tries = 0;
+    while (found == 0 - 2 && tries < 2) {
+        if (sock_send_all(fd, q, qlen) != qlen) { return 0 - 1; }
+        var until = clock_now_ns() + 2000000000;
+        if (ms >= 0) {
+            var cut = t0 + ms * 1000000;
+            if (tries == 0) { cut = t0 + ms * 500000; }
+            if (cut < until) { until = cut; }
+        }
+        var reads = 0;
+        while (found == 0 - 2 && reads < 8) {
+            var left = until - clock_now_ns();
+            if (left <= 0) { break; }
+            if (_net_wait_ms(fd, 0, (left + 999999) / 1000000) != 1) { break; }
+            var n = _net_dns_recv(fd, &r);
+            if (n >= 0) {
+                found = _net_dns_answer(&r, n, q, qlen);
+                reads += 1;
+            } elif (n != 0 - 4 && n != 0 - 11 && n != 0 - 35) {
+                break;      # not EINTR, nor EAGAIN (Linux 11, Darwin 35): the port is closed, the net down
+            }
+        }
+        tries += 1;
+    }
+    return found;
+}
+
 # Resolve `host` by ONE DNS A query over UDP to the nameserver `ns` (packed, network byte
 # order) at `port`. Returns the first A address of the reply, or -1: a name DNS cannot carry,
 # no entropy for the query id, no socket, NXDOMAIN / no A record, or no reply (two sends, 2 s
@@ -1492,30 +2048,51 @@ fn _net_dns_answer(r, n, q, qlen): i64 {
 # connected so only `ns` is heard.
 # No heap: the query and reply buffers are on the stack (512 B — no EDNS is offered).
 fn net_dns_query_ipv4(host, ns, port): i64 {
+    return net_dns_query_ipv4_ms(host, ns, port, 0 - 1);
+}
+
+# net_dns_query_ipv4 that is over within `ms` milliseconds, its two sends and every datagram that is
+# not the reply included: -1 when the time passes first. `ms` only shortens the wait — the two
+# sends' 2 s each stay the most it takes. 0: -1 with nothing sent; < 0 (or above 10^12): no bound
+# of its own, as net_dns_query_ipv4. CHANGELOG [6.7.22]
+fn net_dns_query_ipv4_ms(host, ns, port, ms): i64 {
+    return _net_dns_lookup(host, ns, 0, 0, port, ms);
+}
+
+# A datagram socket connected to the nameserver at `port`: the packed IPv4 `ns`, or, when `ns6` is
+# not 0, the IPv6 address in the 16 bytes there on the interface with index `scope` (0: no scope).
+# The fd, or -1.
+fn _net_dns_open(ns, ns6, scope, port): i64 {
+    if (ns6 == 0) {
+        var ft, fd = udp_socket();
+        if (is_err_result(ft) == 1) { return 0 - 1; }
+        var ct, cv = sock_connect(fd, ns, port);
+        if (is_err_result(ct) == 1) { sock_close(fd); return 0 - 1; }
+        return fd;
+    }
+    #ifndef CYRIUS_TARGET_AGNOS
+    var fd6 = sys_socket(AF_INET6, SOCK_DGRAM, 0);
+    if (fd6 < 0) { return 0 - 1; }
+    if (net_connect_nb6_scoped(fd6, ns6, port, scope, 2000) != _NET_CONN_NB_OK) { sock_close(fd6); return 0 - 1; }
+    return fd6;
+    #endif
+    return 0 - 1;
+}
+
+# net_dns_query_ipv4_ms against the nameserver _net_dns_open's arguments name.
+fn _net_dns_lookup(host, ns, ns6, scope, port, ms): i64 {
+    var lim = ms;
+    if (lim > _NET_WAIT_MS_MAX) { lim = 0 - 1; }
+    if (lim == 0) { return 0 - 1; }
     var q[512];
-    var r[512];
     var id = _net_dns_id();
     if (id < 0) { return 0 - 1; }
     var qlen = _net_dns_build(&q, id, host);
     if (qlen < 0) { return 0 - 1; }
-    var ft, fd = udp_socket();
-    if (is_err_result(ft) == 1) { return 0 - 1; }
-    var ct, cv = sock_connect(fd, ns, port);
-    if (is_err_result(ct) == 1) { sock_close(fd); return 0 - 1; }
-    sock_set_recv_timeout(fd, 2, 0);
-    var found = 0 - 2;
-    var tries = 0;
-    while (found == 0 - 2 && tries < 2) {
-        if (sock_send_all(fd, &q, qlen) != qlen) { found = 0 - 1; }
-        var reads = 0;
-        while (found == 0 - 2 && reads < 8) {
-            var rt, rn = sock_recv(fd, &r, 512);
-            if (is_err_result(rt) == 1) { reads = 8; }
-            elif (rn <= 0) { reads = 8; }
-            else { found = _net_dns_answer(&r, rn, &q, qlen); reads += 1; }
-        }
-        tries += 1;
-    }
+    var fd = _net_dns_open(ns, ns6, scope, port);
+    if (fd < 0) { return 0 - 1; }
+    var found = 0 - 1;
+    if (sock_set_nonblocking(fd) >= 0) { found = _net_dns_exchange(fd, &q, qlen, lim); }
     sock_close(fd);
     if (found < 0) { return 0 - 1; }
     return found;
@@ -1524,29 +2101,102 @@ fn net_dns_query_ipv4(host, ns, port): i64 {
 # Resolve a host name or IPv4 literal to the packed network-byte-order address `sock_connect`
 # takes, or -1. In order: a dotted-quad literal; `localhost` and any `*.localhost` name, which
 # are always 127.0.0.1 (RFC 6761); the IPv4 entries of /etc/hosts; one DNS A query to the first
-# IPv4 `nameserver` in /etc/resolv.conf — 127.0.0.1 when it names none, as glibc does. agnos
+# IPv4 `nameserver` in /etc/resolv.conf, else to its first IPv6 one (6.7.22) — 127.0.0.1 when it
+# names none, as glibc does. agnos
 # has no BSD UDP socket, so there only the first three steps can succeed. On Windows the last
 # two steps are the system resolver instead (see _net_resolve_win).
 fn net_resolve_ipv4(host): i64 {
+    return net_resolve_ipv4_ms(host, 0 - 1);
+}
+
+# net_resolve_ipv4 that is over within `ms` milliseconds: -1 when the time passes first, as for a
+# name that does not resolve (the caller holds the clock). < 0: no bound of its own, as
+# net_resolve_ipv4. The steps that ask no server — a literal, `localhost` and, on Linux and macOS, a
+# hosts-file name — answer whatever `ms` is, 0 included. On Windows the hosts file is part of the
+# system resolver's lookup, which is cancelled when the time passes (_net_resolve_win_ms); a Windows
+# before 8 has no lookup that can be cancelled, and answers -1 rather than run past `ms`.
+# CHANGELOG [6.7.22]
+fn net_resolve_ipv4_ms(host, ms): i64 {
     if (host == 0) { return 0 - 1; }
     if (load8(host) == 0) { return 0 - 1; }
     var lit = net_parse_ipv4(host);
     if (lit != 0 - 1) { return lit; }
-    if (_net_is_localhost(host)) { return INADDR_LOOPBACK(); }
+    if (net_is_localhost(host)) { return INADDR_LOOPBACK(); }
     #ifdef CYRIUS_TARGET_WIN
-    var w = _net_resolve_win(host);
-    return w;
+    if (ms < 0) { return _net_resolve_win(host); }
+    return _net_resolve_win_ms(host, ms);
     #endif
     #ifndef CYRIUS_TARGET_WIN
-    var h = _net_conf_scan("/etc/hosts", host);
-    if (h != 0 - 1) { return h; }
-    var ns = _net_conf_scan("/etc/resolv.conf", 0);
-    if (ns == 0 - 1) { ns = INADDR_LOOPBACK(); }
-    return net_dns_query_ipv4(host, ns, 53);
+    return _net_resolve_files(host, "/etc/hosts", "/etc/resolv.conf", 53, ms);
     #endif
 }
 
+#ifndef CYRIUS_TARGET_WIN
+# The steps after the literal and localhost, over the hosts(5) file `hosts` and the resolv.conf(5)
+# file `conf`, the nameserver at `port`. One clock: what the files took comes off the query's `ms`.
+# ⛔ An IPv6 nameserver is asked when no IPv4 one is listed: a resolv.conf that holds only IPv6 ones
+# (an IPv6-only network's, a container's) sent every lookup to 127.0.0.1, where nothing usually
+# answers. CHANGELOG [6.7.22]
+fn _net_resolve_files(host, hosts, conf, port, ms): i64 {
+    var t0 = clock_now_ns();
+    var h = net_hosts_ipv4(hosts, host);
+    if (h != 0 - 1) { return h; }
+    var ns = net_nameserver_ipv4(conf);
+    var ns6 = 0;
+    var b6[16];
+    var scope[8];
+    store64(&scope, 0);
+    if (ns == 0 - 1) {
+        if (net_nameserver_ipv6(conf, &b6, &scope) == 0) { ns6 = &b6; }
+        else { ns = INADDR_LOOPBACK(); }
+    }
+    var left = ms;
+    if (ms > 0) {
+        left = ms - (clock_now_ns() - t0) / 1000000;
+        if (left < 0) { left = 0; }
+    }
+    return _net_dns_lookup(host, ns, ns6, load64(&scope), port, left);
+}
+#endif
+
 #ifdef CYRIUS_TARGET_WIN
+# Whether the system resolver may be asked for `host` (Winsock is started on the way). Refused: a
+# name with a byte that is not printable ASCII (getaddrinfo reads an ANSI code-page string, and
+# IDNs need punycode first), and a name Windows would parse as an ADDRESS although net_parse_ipv4
+# refused it ("010.0.0.1", "127.1", "0x7f000001") — the strict-literal rule must not be undone one
+# layer down. Measured: wine's getaddrinfo (glibc) reads all three as addresses; Windows' own
+# refused them on cass, so there this is defence. CHANGELOG [6.6.11]
+fn _net_win_lookup_ok(host): bool {
+    var n = strlen(host);
+    if (n == 0 || n > 254) { return false; }
+    var i = 0;
+    while (i < n) {
+        var c = load8(host + i);
+        if (c <= 32 || c >= 127) { return false; }
+        i += 1;
+    }
+    if (_net_wsa_init() != 0) { return false; }
+    var hints[48];                                  # ADDRINFOA
+    memset(&hints, 0, 48);
+    store32(&hints, 4);                             # ai_flags = AI_NUMERICHOST
+    store32(&hints + 4, AF_INET);                   # ai_family
+    var res[8];
+    store64(&res, 0);
+    if (_net_wsa_rc(syscall(0xF02B, host, 0, &hints, &res)) != 0) { return true; }
+    syscall(0xF02C, load64(&res));                  # freeaddrinfo
+    return false;                                   # a numeric form the strict parser refused
+}
+
+# The first IPv4 address in the ADDRINFOA / ADDRINFOEXW list at `ai`, or -1. Both hold ai_family @4
+# and ai_addr @32 on Win64 (sin_addr is at +4 there); `next` is ai_next's offset, 40 or 64.
+fn _net_win_first_ipv4(ai, next): i64 {
+    while (ai != 0) {
+        if (load32(ai + 4) == AF_INET && load64(ai + 32) != 0) { return load32(load64(ai + 32) + 4); }
+        ai = load64(ai + next);
+    }
+    return 0 - 1;
+}
+
 # net_resolve_ipv4's Windows steps: getaddrinfo, the SYSTEM resolver — the real hosts file
 # (%SystemRoot%\System32\drivers\etc\hosts) and the adapters' DNS servers. Returns the first
 # IPv4 address, or -1.
@@ -1555,42 +2205,74 @@ fn net_resolve_ipv4(host): i64 {
 # any authenticated user may create folders at the root of the system drive, so the POSIX steps
 # let an unprivileged local user redirect every other user's lookups; and port 53 is not
 # privileged there, so the fallback nameserver is whoever binds it first. CHANGELOG [6.6.11]
-# Refused before any lookup: a name with a byte that is not printable ASCII (getaddrinfo reads
-# an ANSI code-page string, and IDNs need punycode first), and a name Windows would parse as an
-# ADDRESS although net_parse_ipv4 refused it ("010.0.0.1", "127.1", "0x7f000001") — the
-# strict-literal rule must not be undone one layer down. Measured: wine's getaddrinfo (glibc)
-# reads all three as addresses; Windows' own refused them on cass, so there this is defence.
 fn _net_resolve_win(host): i64 {
-    var n = strlen(host);
-    if (n == 0 || n > 254) { return 0 - 1; }
-    var i = 0;
-    while (i < n) {
-        var c = load8(host + i);
-        if (c <= 32 || c >= 127) { return 0 - 1; }
-        i += 1;
-    }
-    if (_net_wsa_init() != 0) { return 0 - 1; }
+    if (!_net_win_lookup_ok(host)) { return 0 - 1; }
     var hints[48];                                  # ADDRINFOA
     memset(&hints, 0, 48);
-    store32(&hints, 4);                             # ai_flags = AI_NUMERICHOST
     store32(&hints + 4, AF_INET);                   # ai_family
     var res[8];
     store64(&res, 0);
-    if (_net_wsa_rc(syscall(0xF02B, host, 0, &hints, &res)) == 0) {
-        syscall(0xF02C, load64(&res));              # freeaddrinfo
-        return 0 - 1;                               # a numeric form the strict parser refused
-    }
-    store32(&hints, 0);
-    store64(&res, 0);
     if (_net_wsa_rc(syscall(0xF02B, host, 0, &hints, &res)) != 0) { return 0 - 1; }
-    var addr = 0 - 1;
-    var ai = load64(&res);
-    while (ai != 0 && addr == 0 - 1) {
-        # ADDRINFOA on Win64: ai_family @4, ai_addr @32, ai_next @40; sin_addr is at +4.
-        if (load32(ai + 4) == AF_INET && load64(ai + 32) != 0) { addr = load32(load64(ai + 32) + 4); }
-        ai = load64(ai + 40);
-    }
+    var addr = _net_win_first_ipv4(load64(&res), 40);
     syscall(0xF02C, load64(&res));                  # freeaddrinfo
+    return addr;
+}
+
+# _net_resolve_win over within `ms` (>= 0) milliseconds: the same resolver through GetAddrInfoExW,
+# started OVERLAPPED, waited on for `ms` and cancelled when they pass.
+# ⛔ NEVER its `timeout` argument: Windows answers WSAEINVAL to one without an OVERLAPPED — even for
+# localhost — and ignores it beside one, while wine honours it (measured on cass). And NEVER return
+# before the event is set: the OVERLAPPED and the result pointer are in THIS frame, and a lookup
+# still running writes to them — the wait after the cancel is not optional.
+# The entry points are found at run time (Windows 8 and later have them; _net_wsa_sendto_fn's way),
+# and a missing one is -1, never a lookup without a bound. CHANGELOG [6.7.22]
+fn _net_resolve_win_ms(host, ms): i64 {
+    if (!_net_win_lookup_ok(host)) { return 0 - 1; }
+    var ws = syscall(0xF013, "ws2_32.dll");                              # GetModuleHandleA
+    var kr = syscall(0xF013, "kernel32.dll");
+    if (ws == 0 || kr == 0) { return 0 - 1; }
+    var f_start = syscall(0xF014, ws, "GetAddrInfoExW");                 # GetProcAddress
+    var f_cancel = syscall(0xF014, ws, "GetAddrInfoExCancel");
+    var f_result = syscall(0xF014, ws, "GetAddrInfoExOverlappedResult");
+    var f_free = syscall(0xF014, ws, "FreeAddrInfoExW");
+    var f_event = syscall(0xF014, kr, "CreateEventW");
+    if (f_start == 0 || f_cancel == 0 || f_result == 0 || f_free == 0 || f_event == 0) { return 0 - 1; }
+    var wide[512];                                  # at most 254 ASCII bytes, as UTF-16, and a NUL
+    var i = 0;
+    while (load8(host + i) != 0) {
+        store16(&wide + i * 2, load8(host + i));
+        i += 1;
+    }
+    store16(&wide + i * 2, 0);
+    var hints[72];                                  # ADDRINFOEXW
+    memset(&hints, 0, 72);
+    store32(&hints + 4, AF_INET);                   # ai_family
+    var ov[32];                                     # OVERLAPPED: hEvent @24
+    memset(&ov, 0, 32);
+    var res[8];
+    var lookup[8];
+    store64(&res, 0);
+    store64(&lookup, 0);
+    # A HANDLE has 32 significant bits on Win64, so the mask loses nothing (pe_wsa_lasterr_masked axis 3).
+    store64(&ov + 24, callptr(f_event, 0, 1, 0, 0) & 0xFFFFFFFF);   # manual-reset, not signalled
+    var ev = load64(&ov + 24);
+    if (ev == 0) { return 0 - 1; }
+    var rc = callptr(f_start, &wide, 0, 0, 0, &hints, &res, 0, &ov, 0, &lookup) & 0xFFFFFFFF;
+    if (rc == 997) {                                # WSA_IO_PENDING
+        var dw = ms;
+        if (dw > 0x7FFFFFFF) { dw = 0x7FFFFFFF; }   # 24 days: the resolver gives up long before
+        if ((syscall(61441, ev, dw) & 0xFFFFFFFF) != 0) {       # WaitForSingleObject
+            callptr(f_cancel, &lookup);
+            syscall(61441, ev, 0xFFFFFFFF);         # the cancelled lookup's own end
+        }
+        rc = callptr(f_result, &ov) & 0xFFFFFFFF;
+    }
+    var addr = 0 - 1;
+    if (rc == 0) { addr = _net_win_first_ipv4(load64(&res), 64); }
+    if (load64(&res) != 0) {
+        callptr(f_free, load64(&res));
+    }
+    syscall(3, ev);                                 # CloseHandle
     return addr;
 }
 #endif

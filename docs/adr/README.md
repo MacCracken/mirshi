@@ -39,3 +39,4 @@ Decisions about mirshi — what we chose, the context, and the consequences we a
 - [0018 — The agnos 1.57.13 band: fd_kind, console_mode and sock_send_dl, supervisor-emulated](0018-agnos-1-57-13-band-fd-kind-console-mode-send-dl.md) — *Accepted*
 - [0019 — The 1.13.0 re-sync band: supervisor-side listings, an opaque readdir cursor, synthesized tables](0019-abi-resync-cheap-band-supervisor-side.md) — *Accepted*
 - [0020 — The process environment: a lexical cwd per process, the kernel's init env, inherited fd tables, an exec-status pipe](0020-process-environment-lexical-cwd-init-env-inherited-fds.md) — *Accepted*
+- [0021 — epoll in the agnos 1.57.17 form, a timed wait the loop holds, a connect with its own deadline](0021-epoll-1-57-17-form-held-timed-wait.md) — *Accepted*

@@ -1,7 +1,8 @@
 # tls_hostid.cyr — classify a TLS client's `host` as a reference identity (RFC 9525 §6.3).
-# Internal to the TLS stack: included by lib/tls.cyr and lib/tls_native.cyr, so BOTH
-# backends classify a host with the same code — the native SAN walk
-# (`_tn_cert_san_match`, tls_native_conn.cyr) and the libssl binder
+# Shared by the TLS stack and, since 6.7.22, lib/net.cyr; no public fn of its own. ⚠ lib/net.cyr's public
+# net_parse_ipv6 IS _tn_parse_ipv6, so a change to that parser changes a public verb. lib/tls.cyr and
+# lib/tls_native.cyr include it, so BOTH backends classify a host with the same code — the native
+# SAN walk (`_tn_cert_san_match`, tls_native_conn.cyr) and the libssl binder
 # (`_tls_libssl_bind_host`, tls.cyr), which is compiled in a `-D CYRIUS_TLS_LIBSSL`
 # build that carries no native stack. `_tn_parse_ip_literal` is the one entry point:
 # 4 / 16 an IPv4 / IPv6 literal (compared with iPAddress SANs only), 0 a DNS name

@@ -196,7 +196,8 @@ fn _tn_ks_alloc(ks, n): i64 {
 # Initialize a key-schedule state. hash_algo is TLS_HASH_SHA256 or
 # TLS_HASH_SHA384. Computes the Early Secret with PSK = 0^HashLen (no
 # PSK case — call tls_native_keysched_set_psk first to override).
-# Returns the state handle (>0) or 0 on OOM / invalid algo.
+# Returns the state handle (>0) or 0 on OOM / invalid algo (a refused
+# block gives the ones granted before it back to `a`; CHANGELOG [6.7.21]).
 # v6.2.25: arena-parameterized. `a` (Allocator handle, 0=global bump) backs the
 # state struct + every secret derived from it (stashed at TLS_KS_OFF_ALLOC so the
 # derive fns route through _tn_ks_alloc). a==0 is byte-identical to the old ctor.
@@ -218,15 +219,25 @@ fn tls_native_keysched_new_in(a, hash_algo): i64 {
     # Compute Early Secret = HKDF-Extract(0, PSK).
     # No-PSK case: PSK = HashLen zero bytes. Salt is also 0 (length 0).
     var zero_psk = _tn_ks_alloc(st, hash_len);
-    if (zero_psk == 0) { return 0; }
+    if (zero_psk == 0) { return _tn_ks_new_refused(a, st, 0); }
     var i = 0;
     while (i < hash_len) { store8(zero_psk + i, 0); i = i + 1; }
     var early = _tn_ks_alloc(st, hash_len);
-    if (early == 0) { return 0; }
+    if (early == 0) { return _tn_ks_new_refused(a, st, zero_psk); }
     _tn_hkdf_extract(0, 0, zero_psk, hash_len, hash_algo, early);
     store64(st + 24, early);
     store64(st + 16, TLS_KSP_EARLY);
     return st;
+}
+
+# A key schedule whose second or third block was refused gives back the blocks it was granted (the
+# PSK scratch when there is one, then the state) before answering 0: the caller, holding 0, has no
+# pointer to free them by. a == 0, the global bump, frees nothing. CHANGELOG [6.7.21]
+fn _tn_ks_new_refused(a, st, zp): i64 {
+    if (a == 0) { return 0; }
+    if (zp != 0) { free_via(a, zp); }
+    free_via(a, st);
+    return 0;
 }
 
 # Global-bump key-schedule ctor (the a==0 case of tls_native_keysched_new_in).
@@ -235,8 +246,9 @@ fn tls_native_keysched_new(hash_algo): i64 {
 }
 
 # Override the PSK and recompute the Early Secret. Must be called
-# before tls_native_keysched_derive_handshake. PSK is hash_len bytes
-# (binder-derived in real handshakes — for now caller supplies it).
+# before tls_native_keysched_derive_handshake. PSK is hash_len bytes,
+# supplied by the caller: the native stack makes no PSK handshake of its
+# own (resumption / 0-RTT are libssl-only — lib/tls_native.cyr's header).
 fn tls_native_keysched_set_psk(ks, psk, psk_len): i64 {
     if (ks == 0) { return TLS_ERR_INVALID_PARAM; }
     var hash_algo = load64(ks);
@@ -300,11 +312,11 @@ fn tls_native_keysched_derive_handshake(ks, dhe, dhe_len, transcript): i64 {
 }
 
 # Advance to the Master Secret. `transcript` must contain everything
-# through server Finished (for app/exporter) — caller is responsible
-# for the resumption_master derivation needing the FULL transcript
-# through client Finished; that's the slot-.21 wiring concern, not
-# .13's. For now we derive resumption_master with whatever's in the
-# transcript at call time; consumer-level fns at .21+ orchestrate.
+# through server Finished (for app/exporter). resumption_master is
+# derived over the same `transcript`, as it stands at the call — RFC
+# 8446 § 7.1 takes it through client Finished, so it is not a resumption
+# secret a peer would agree on; the native stack resumes nothing
+# (resumption / 0-RTT are libssl-only — lib/tls_native.cyr's header).
 # Derives:
 #   - master_secret
 #   - client_application_traffic_secret  ("c ap traffic")

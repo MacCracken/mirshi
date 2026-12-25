@@ -40,6 +40,7 @@ include "src/decode.cyr"
 enum MirshiPtrace {
     SYS_PTRACE = 101;
     SYS_CLOSE_RANGE = 436;
+    SYS_RT_SIGACTION = 13;
     MFD_CLOEXEC = 1;                  # 1.12.3: memfd_create flag — the spawn#3 image fd closes at execveat
     F_DUPFD_X = 0;                    # 1.13.1 fcntl: duplicate onto the lowest free fd >= arg
     F_DUPFD_CLOEXEC_X = 1030;         # ...with FD_CLOEXEC
@@ -56,6 +57,7 @@ enum MirshiPtrace {
     PTRACE_POKEUSER = 6;              # 0.8.0: write ONE user-area word (exit stop writes only rax)
     PTRACE_SYSEMU = 31;
     PTRACE_GETSIGINFO = 0x4202;       # 0.6.0: probe a non-syscall stop — fails -EINVAL at a group-stop
+    PTRACE_PEEKSIGINFO = 0x4209;      # 1.14.0: read a queued signal and leave it queued
     PTRACE_SETOPTIONS = 0x4200;
     PTRACE_O_TRACESYSGOOD = 0x1;      # syscall-stops report SIGTRAP|0x80
     PTRACE_O_EXITKILL = 0x100000;     # SIGKILL the child if the tracer dies
@@ -66,8 +68,8 @@ enum MirshiPtrace {
     SIGINFO_SIZE = 128;              # siginfo_t size on x86_64 (PTRACE_GETSIGINFO output buffer)
     SYSCALL_STOP_SIG = 0x85;          # SIGTRAP(5) | 0x80 — the TRACESYSGOOD marker
     EXECVE_FAILED = 127;
-    BOUND_FAILED = 126;               # seccomp bound failed to install — child aborted, not run unbounded
-    WAIT_FAILED = 125;                # mirshi's own exit code when a wait fails irrecoverably
+    BOUND_FAILED = 126;               # no tracer, seccomp bound or root anchor — child aborted, not run without it
+    WAIT_FAILED = 125;                # mirshi's own exit code when a wait, or the signalfd for one, fails for good
     __WALL = 0x40000000;              # wait4: reap children of ANY signal-delivery flavor (v1.5.0
     # multi-tracee demux; robust for supervisor-forked grandchildren)
     PAUSE_YIELD_NS = 1000000;         # v1.6.0 pause#14 bounded-yield quantum (1 ms — the "one hlt"
@@ -140,6 +142,22 @@ fn _wait_any(status): i64 {
     return r;
 }
 
+# 1.14.0: a fd that is readable once a child has stopped or died, so the loop (_next_stop) can wait for a stop and for
+# the held processes' sockets in one poll. The kernel sends the tracer SIGCHLD at each stop; it is blocked here and
+# read from a signalfd. A launcher that ignored SIGCHLD passed that on, and an ignored SIGCHLD is never sent, so the
+# default action comes back first. _stop_watch returns the fd, or -errno.
+var _stop_fd = 0 - 1;
+fn _stop_watch(): i64 {
+    var act[32];                                        # {handler = SIG_DFL (0); flags; restorer; mask}
+    memset(&act, 0, 32);
+    syscall(SYS_RT_SIGACTION, SIGCHLD, &act, 0, 8);
+    var set[8];
+    store64(&set, 1 << (SIGCHLD - 1));
+    sys_sigprocmask(SIG_BLOCK, &set, 0);
+    _stop_fd = sys_signalfd(0 - 1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
+    return _stop_fd;
+}
+
 # The translation layer: pure agnos->Linux mapping (src/translate.cyr, also
 # unit-tested) then the impure register-rewriting dispatcher (src/dispatch.cyr).
 # Included HERE so they see decode.cyr's REG_*, the MirshiPtrace enum, pt(), and
@@ -189,7 +207,18 @@ fn _child_fail(st, code): i64 {
 # syscall here is a spurious pre-image trap. Each step FAIL-CLOSED (SYS_EXIT — never run with
 # confinement/bound silently off). Returns 0 on full success; never returns on a setup failure.
 fn _child_setup(bound, rootpath, lo, k1, k2): i64 {
-    pt(PTRACE_TRACEME, 0, 0, 0);
+    # 1.14.0: traced, or not run. An untraced image would make its agnos numbers as Linux calls, past --root and the
+    # net policy. A child's exec stops for the tracer by a SIGTRAP, which must not be blocked then, and no other
+    # signal is either: an agnos process starts with none blocked, whatever the supervisor (SIGCHLD) or mirshi's
+    # launcher blocks, and one that stayed queued would never let a held process rest (_host_signal).
+    var none[8];
+    store64(&none, 0);
+    var traced = 0;
+    if (pt(PTRACE_TRACEME, 0, 0, 0) == 0) { if (sys_sigprocmask(SIG_SETMASK, &none, 0) == 0) { traced = 1; } }
+    if (traced == 0) {
+        _emit(2, "mirshi: the child cannot be traced — refusing to run it\n");
+        return _child_fail(SPAWN_ST_SETUP, BOUND_FAILED);
+    }
     # 0.6.0 host-resource bounds: kernel-enforced rlimits (address space + fds) so a runaway/hostile
     # child can't exhaust the host. ALWAYS on and FIRST — before any seccomp filter, so prlimit64
     # needs no allowlist entry and the child can't raise them.
@@ -916,6 +945,8 @@ fn _do_kill(pid, regs, rec): i64 {
     if (ok == 0) { return _net_emu(pid, regs, 0 - 1); }             # not self/child -> denied
     if (probe == 1) { return _net_emu(pid, regs, 0); }               # authorized: 0, nothing posted
     store64(t + C_PENDING_SIG, load64(t + C_PENDING_SIG) | _sig_bit(sig));   # set the pending bit
+    store64(t + C_EPW_SIG, load64(t + C_EPW_SIG) | _sig_bit(sig));   # 1.14.0: ends the target's timed epoll_wait#21
+    _epw_due = 0;                                                    # ...or makes a signalfd it watches ready
     return _net_emu(pid, regs, 0);
 }
 
@@ -1042,6 +1073,127 @@ fn _trace_log(pid): i64 {
     return 0;
 }
 
+# Save the dispatch carry of `rec`'s call into its record; the globals are then free for the next child's stop. The
+# child's next stop is the call's exit.
+fn _enter_done(rec, verdict): i64 {
+    store64(rec + C_STRAT, verdict);
+    store64(rec + C_XLAT_EMU_RET, _xlat_emu_ret);
+    store64(rec + C_M2_OUT_PTR, _m2_out_ptr);
+    store64(rec + C_M2_OUT_CAP, _m2_out_cap);
+    store64(rec + C_M2_SCRATCH, _m2_scratch);
+    store64(rec + C_AT_ENTRY, 0);
+    return 0;
+}
+
+# 1.14.0 — the timed epoll_wait#21. A process whose wait is not over is HELD: it stays stopped at the call and takes
+# no turn of the loop, however many of them there are. What can end a wait is a deadline, a timerfd, a socket or a
+# signal, so the loop sleeps until the first of those or until another child stops, and then looks at all the held
+# processes together (_epw_pass). It sleeps EPW_HOST_US at most, for the sake of _host_signal. Other children that
+# never let it sleep do not put a look off by more than EPOLL_YIELD_NS. See docs/adr/0021.
+
+# The sleep's poll set: _stop_fd, then every held process's sockets (at most NET_SLOTS each: it waits on one instance)
+# — then a timespec (EPW_TS), a signal's record (EPW_SIGINFO) and _host_signal's question (EPW_PEEK). Lazy-alloc-once.
+enum MirshiEpwSet {
+    EPW_TS = 1032;                    # (1 + MAX_CHILDREN x NET_SLOTS) x 8
+    EPW_SIGINFO = 1048;               # struct signalfd_siginfo or siginfo_t, 128 B either
+    EPW_PEEK = 1176;                  # struct ptrace_peeksiginfo_args {u64 offset; u32 flags; i32 count}
+    EPW_SIZE = 1192;
+    EPW_HOST_US = 250000;             # the longest a held process's signal from outside goes unseen
+}
+var _epw_buf = 0;
+var _epw_n = 0;                       # the entries in use
+var _epw_seen = 0;                    # when the last look was (µs)
+fn _epw_set(): i64 {
+    if (_epw_buf == 0) {
+        _epw_buf = alloc(EPW_SIZE);
+        store32(_epw_buf + 0, _stop_fd);
+        store16(_epw_buf + 4, POLLIN);
+    }
+    return _epw_buf;
+}
+
+# 1 when a Linux signal is queued for the held child `pid`: one that something outside mirshi sent. The kernel tells
+# neither a stopped child nor its tracer, so the loop has to ask, for the thread's queue and then the process's. The
+# child blocks none (_child_setup), so whatever is queued is delivered as soon as it runs.
+fn _host_signal(pid): i64 {
+    var args = _epw_set() + EPW_PEEK;
+    store64(args + 0, 0);
+    store32(args + 8, 0);
+    store32(args + 12, 1);
+    if (pt(PTRACE_PEEKSIGINFO, pid, args, _epw_set() + EPW_SIGINFO) > 0) { return 1; }
+    store32(args + 8, 1);                               # PTRACE_PEEKSIGINFO_SHARED
+    if (pt(PTRACE_PEEKSIGINFO, pid, args, _epw_set() + EPW_SIGINFO) > 0) { return 1; }
+    return 0;
+}
+
+# Look at every held process once: answer and resume the ones whose wait is over, and collect what can end the waits
+# of the others — their sockets in the poll set, the first of their deadlines and timers in _epw_due (-1 when no
+# process is held any more). One with a signal from outside makes its call again: the signal stops it on the way, is
+# handled as any other, and the wait goes on if the process lives.
+fn _epw_pass(regs): i64 {
+    var set = _epw_set();
+    var tbl = _child_tbl();
+    var first = _mono_us() + EPW_HOST_US;
+    var held = 0;
+    var i = 0;
+    _epw_n = 1;
+    while (i < MAX_CHILDREN) {
+        var rec = tbl + i * CHILD_REC_SIZE;
+        i = i + 1;
+        if (_epw_waiting(rec) == 0) { continue; }
+        var hpid = load64(rec + C_HOST_PID);
+        if (pt(PTRACE_GETREGS, hpid, 0, regs) < 0) { continue; }   # killed: the next wait4 reports it
+        _cur_rec = rec;
+        var verdict = _do_epoll_wait(hpid, regs);
+        if (verdict == STRAT_HELD) { if (_host_signal(hpid) == 1) { verdict = _ep_again(hpid, regs); } }
+        if (verdict != STRAT_HELD) {
+            _enter_done(rec, verdict);
+            pt(PTRACE_SYSCALL, hpid, 0, 0);
+            continue;
+        }
+        var b = _epoll_inst(decode_arg(regs, 0));
+        var k = 0;
+        while (k < _ep_count(b)) {
+            _epw_n = _ep_pollfd(set, _epw_n, b, k);
+            first = _epw_sooner(first, _ep_timer_us(b, k));
+            k = k + 1;
+        }
+        first = _epw_sooner(first, load64(rec + C_EPW_DL));
+        held = held + 1;
+    }
+    _epw_due = 0 - 1;
+    if (held > 0) { _epw_due = first; }
+    _epw_seen = _mono_us();
+    return 0;
+}
+
+# The next stop or death of any child, as _wait_any returns it, with the held processes looked after meanwhile. With
+# none held it is _wait_any. Each turn makes at most one look and one try for a stop, so neither keeps the other
+# waiting.
+fn _next_stop(status, regs): i64 {
+    while (_epw_due >= 0) {
+        if (_mono_us() >= _epw_sooner(_epw_seen + EPOLL_YIELD_NS / 1000, _epw_due)) { _epw_pass(regs); }
+        store64(status, 0);
+        var r = sys_waitpid(0 - 1, status, __WALL | WNOHANG);
+        if (r != 0) { return r; }
+        var us = _epw_due - _mono_us();
+        if (us > 0) {
+            var set = _epw_set();
+            store64(set + EPW_TS, 0);                   # EPW_HOST_US at most, so no whole seconds
+            store64(set + EPW_TS + 8, us * 1000);
+            var n = syscall(SYS_PPOLL, set, _epw_n, set + EPW_TS, 0, 0);
+            if (n > 0) {
+                if (load16(set + 6) != 0) {             # a stop: the next turn's try finds it
+                    syscall(HOST_READ, _stop_fd, set + EPW_SIGINFO, 128);
+                    n = n - 1;
+                }
+                if (n > 0) { _epw_due = 0; }            # a socket
+            }
+        }
+    }
+    return _wait_any(status);
+}
+
 # M1 run mode (default). PTRACE_SYSCALL traps each syscall at ENTRY and EXIT (two
 # stops/call, alternating). At ENTRY the dispatcher (src/dispatch.cyr) rewrites
 # the call to its Linux peer (EXECUTE: kernel runs it in the child's own address
@@ -1068,6 +1220,8 @@ fn _trace_run(root_pid): i64 {
     # wakes any waitpid#4 parkers). PTRACE_O_EXITKILL (set in _attach) SIGKILLs a lingering grand-
     # child on teardown. With only the root present (no spawns yet) this is behaviorally identical
     # to the old single-child loop; the selftest path (_trace_log) stays single-child + untouched.
+    # 1.14.0: without it a held process's sibling could stop unseen. Returning ends mirshi, and EXITKILL the child.
+    if (_stop_watch() < 0) { _emit(2, "mirshi: signalfd failed\n"); return WAIT_FAILED; }
     # _attach left the root stopped at its initial stop — kick it into its first syscall-enter.
     pt(PTRACE_SYSCALL, root_pid, 0, 0);
 
@@ -1076,7 +1230,7 @@ fn _trace_run(root_pid): i64 {
         # would wedge the supervisor (a self-wait / wait-cycle). Break parked waiters (-> agnos -1)
         # before blocking. Cheap (a MAX_CHILDREN scan) vs the ptrace-stop cost it precedes.
         if (_any_running() == 0) { _break_deadlock(); }
-        var wpid = _wait_any(status);
+        var wpid = _next_stop(status, regs);
         if (wpid < 0) { _emit(2, "mirshi: waitpid failed\n"); return WAIT_FAILED; }
         var rec = _child_find_by_host(wpid);
         if (rec == 0) {
@@ -1139,14 +1293,11 @@ fn _trace_run(root_pid): i64 {
                         if (enr == 14) { verdict = _do_pause(wpid, regs, rec); handled = 1; }
                         if (enr == 16) { verdict = _do_kill(wpid, regs, rec); handled = 1; }
                         if (handled == 0) { verdict = translate_dispatch(wpid, regs); }
-                        store64(rec + C_STRAT, verdict);
-                        # Save this child's dispatch carry into its record; the globals are then
-                        # free for the next child's stop (the isolation this whole arc buys).
-                        store64(rec + C_XLAT_EMU_RET, _xlat_emu_ret);
-                        store64(rec + C_M2_OUT_PTR, _m2_out_ptr);
-                        store64(rec + C_M2_OUT_CAP, _m2_out_cap);
-                        store64(rec + C_M2_SCRATCH, _m2_scratch);
-                        store64(rec + C_AT_ENTRY, 0);
+                        if (verdict == STRAT_HELD) {               # 1.14.0: stays stopped, _epw_pass answers it
+                            store64(rec + C_STRAT, verdict);
+                            continue;
+                        }
+                        _enter_done(rec, verdict);
                     } else {
                         # Syscall-EXIT (0.8.0 hot-path opt; docs/benchmarks.md). The exit stop
                         # needs exactly ONE register: rax (the raw kernel return). So read just

@@ -17,8 +17,8 @@ cat > "$sbox/pipe_rt.cyr" <<'EOF'
 include "lib/syscalls.cyr"
 fn main(): i64 {
     var fds = alloc(16);
-    # (1) round-trip: pipe -> write 8 bytes -> read 8 back -> compare (intra-process, write before read
-    # so the in-child read never blocks the single-threaded supervisor).
+    # (1) round-trip: pipe -> write 8 bytes -> read 8 back -> compare (intra-process, write before read:
+    # a read of an empty pipe blocks the process that makes it, and this one has no other to write to it).
     if (sys_pipe(fds) != 0) { return 2; }
     var rfd = load64(fds);
     var wfd = load64(fds + 8);

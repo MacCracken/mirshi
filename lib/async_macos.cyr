@@ -41,8 +41,8 @@ var TASK_READY = 0;
 var TASK_WAITING = 1;
 var TASK_DONE = 2;
 
-# Task struct = lib/async.cyr's 64 bytes: { fp@0, arg@8, state@16, next@24, wait_ident@32,
-# result@40, owned_timer@48, wait_ev@56 }.
+# Task struct = lib/async.cyr's 80 bytes: { fp@0, arg@8, state@16, next@24, wait_ident@32,
+# result@40, owned_timer@48, wait_ev@56, deadline@64, timed_out@72 }.
 #   wait_ident  what a parked task waits on: an fd, a pid, or a timer's ident; -1 when not parked.
 #   wait_ev     WHICH filter(s) it waits on, as _KEV_* bits below; 0 when not parked. It is what
 #               keeps a read-waiter from being woken by write readiness, and a pid-waiter from
@@ -50,7 +50,11 @@ var TASK_DONE = 2;
 #   owned_timer the ident of an EVFILT_TIMER this task armed and must disarm if it is RETIRED
 #               without resuming (the deadline sentinel, an interval); -1 when none. The kqueue
 #               twin of Linux's owned_fd, which _async_retire closes.
-var TASK_SIZE = 64;
+#   deadline@64 the monotonic ns at which a park made with a deadline (async_wait_fd_ms) ends; -1
+#               for none. timed_out@72 = 1 when the task's last park ended at it (async_timed_out).
+#               The poll waits no longer than the soonest one (6.7.21: 64 -> 80 bytes).
+#               CHANGELOG [6.7.21]
+var TASK_SIZE = 80;
 
 # Darwin kevent struct (64-bit): { ident@0 u64, filter@8 i16, flags@10 u16, fflags@12 u32,
 # data@16 i64, udata@24 ptr } = 32 bytes. Filters are int16, stored as their u16 pattern:
@@ -116,6 +120,8 @@ fn async_spawn(rt, fp, arg): i64 {
     store64(t + 40, 0);              # result: captured on done (F2)
     store64(t + 48, 0 - 1);          # owned_timer: none
     store64(t + 56, 0);              # wait_ev: not parked on any filter
+    store64(t + 64, 0 - 1);          # deadline: none (6.7.21)
+    store64(t + 72, 0);              # timed_out (6.7.21)
     store64(rt + 8, t);
     store64(rt + 16, load64(rt + 16) + 1);
     store64(rt + 24, load64(rt + 24) + 1);
@@ -154,6 +160,8 @@ fn _async_kev_park(rt, ident, bits): i64 {
     if (cur == 0) { return 0 - 1; }
     store64(cur + 32, ident);
     store64(cur + 56, bits);
+    store64(cur + 64, 0 - 1);        # no deadline: _async_kev_register sets one (6.7.21)
+    store64(cur + 72, 0);
     store64(cur + 16, TASK_WAITING);
     return 0;
 }
@@ -181,6 +189,7 @@ fn _async_kev_wake(rt, ident, bit): i64 {
                 if ((load64(t + 56) & bit) != 0) {
                     store64(t + 32, 0 - 1);
                     store64(t + 56, 0);
+                    store64(t + 64, 0 - 1);     # woken by its event: the deadline is off (6.7.21)
                     store64(t + 16, TASK_READY);
                     n = n + 1;
                 }
@@ -195,16 +204,20 @@ fn _async_kev_wake(rt, ident, bit): i64 {
 # return into the result slot (@40); a task that parks stays TASK_WAITING. If nothing ran and
 # tasks are parked, block in kevent() once and wake whoever fired: fd readiness, a timer (the
 # async_with_timeout sentinel, an interval tick) or a child's exit; if a coroutine was kept
-# READY, poll without blocking instead. Returns the count of tasks still live (0 = idle).
+# READY, poll without blocking instead. The blocking wait is bounded by the soonest parked deadline,
+# and a park whose deadline has passed is ended (`_async_expire`, 6.7.21). Returns the count of
+# tasks still live (0 = idle).
 fn _async_step(rt): i64 {
     var active = 0;
     var ran = 0;
     var kept = 0;
+    var prev = load64(rt + 40);
     var t = load64(rt + 8);
     while (t != 0) {
         if (load64(t + 16) == TASK_READY) {
             store64(rt + 40, t);            # current task, for the park helpers
             var r = fncall1(load64(t), load64(t + 8));
+            store64(rt + 40, prev);         # no task outside its run (lib/async.cyr). 6.7.21
             ran = 1;
             if (load64(t + 16) == TASK_READY) {
                 # A coroutine suspended at an await that did not park stays READY (6.6.11 —
@@ -224,23 +237,102 @@ fn _async_step(rt): i64 {
         t = load64(t + 24);
     }
     if (active > 0) {
-        if (ran == 0) { _async_kev_poll(rt, 0 - 1); }
-        elif (kept == 1) { _async_kev_poll(rt, 0); }   # so parked tasks are not starved
+        if (ran == 0) { _async_kev_poll(rt, _async_poll_ms(rt)); _async_expire(rt); }
+        elif (kept == 1) { _async_kev_poll(rt, 0); _async_expire(rt); }   # parked tasks not starved
     }
     return active;
 }
 
-# Collect up to _KEV_BATCH events from the runtime's kqueue — blocking until one arrives when `block` is
-# -1, returning at once when it is 0 — and wake whoever fired. kqueue reports ONE event per
-# (ident, filter), so the directions of one fd, a timer and a pid arrive as distinct events.
-# Returns the number of events taken.
-fn _async_kev_poll(rt, block): i64 {
+# The monotonic deadline, in ns, of a park that lasts `ms` milliseconds; -1 (none) when `ms` < 0,
+# or when it would pass 2^62 ns (146 years). Mirror of lib/async.cyr's. 6.7.21.
+fn _async_deadline_ns(ms): i64 {
+    if (ms < 0) { return 0 - 1; }
+    if (ms >= 4611686018427) { return 0 - 1; }
+    return clock_now_ns() + ms * 1000000;
+}
+
+# How long the poll may block, in ms, for the soonest parked deadline: -1 when none (wait for an
+# event), 0 when one has passed, else the time left rounded up. Mirror of lib/async.cyr's. 6.7.21.
+fn _async_poll_ms(rt): i64 {
+    var soon = 0 - 1;
+    var t = load64(rt + 8);
+    while (t != 0) {
+        if (load64(t + 16) == TASK_WAITING) {
+            var d = load64(t + 64);
+            if (d >= 0) {
+                if (soon < 0 || d < soon) { soon = d; }
+            }
+        }
+        t = load64(t + 24);
+    }
+    if (soon < 0) { return 0 - 1; }
+    var left = soon - clock_now_ns();
+    if (left <= 0) { return 0; }
+    var ms = (left + 999999) / 1000000;
+    if (ms > 2147483647) { ms = 2147483647; }
+    return ms;
+}
+
+# End every park whose deadline has passed: the task READY with timed_out (@72) = 1, its wait
+# cleared, and each of its read / write filters deleted unless another parked task still waits on
+# it (kqueue keys by (ident, filter): deleting it would drop that waiter too). A filter already
+# delivered (EV_ONESHOT) answers -ENOENT, which is ignored. Returns how many it ended. 6.7.21.
+# CHANGELOG [6.7.21]
+fn _async_expire(rt): i64 {
+    var now = 0 - 1;
+    var n = 0;
+    var t = load64(rt + 8);
+    while (t != 0) {
+        if (load64(t + 16) == TASK_WAITING) {
+            var d = load64(t + 64);
+            if (d >= 0) {
+                if (now < 0) { now = clock_now_ns(); }
+                if (now >= d) {
+                    var ident = load64(t + 32);
+                    var bits = load64(t + 56);
+                    store64(t + 32, 0 - 1);
+                    store64(t + 56, 0);
+                    store64(t + 64, 0 - 1);
+                    store64(t + 72, 1);
+                    store64(t + 16, TASK_READY);
+                    _async_kev_unregister(rt, ident, bits);
+                    n = n + 1;
+                }
+            }
+        }
+        t = load64(t + 24);
+    }
+    return n;
+}
+
+# Delete the read / write filters in `bits` on `ident` that no parked task still waits on — what a
+# task leaving its park (expired, or retired) takes out of the kqueue. 6.7.21.
+fn _async_kev_unregister(rt, ident, bits): i64 {
+    var kq = load64(rt);
+    var left = _async_kev_mask(rt, ident);
+    if ((bits & _KEV_READ) != 0) {
+        if ((left & _KEV_READ) == 0) { _async_kev_change(kq, ident, _KEVF_READ, _EV_DELETE, 0, 0); }
+    }
+    if ((bits & _KEV_WRITE) != 0) {
+        if ((left & _KEV_WRITE) == 0) { _async_kev_change(kq, ident, _KEVF_WRITE, _EV_DELETE, 0, 0); }
+    }
+    return 0;
+}
+
+# Collect up to _KEV_BATCH events from the runtime's kqueue — blocking until one arrives when `ms` is
+# negative, for at most `ms` milliseconds otherwise (0: return at once; 6.7.21: the soonest parked
+# deadline) — and wake whoever fired. kqueue reports ONE event per (ident, filter), so the
+# directions of one fd, a timer and a pid arrive as distinct events. Returns the number of events
+# taken.
+fn _async_kev_poll(rt, ms): i64 {
     var evb[_KEV_BATCH * _KEV_SIZE];
     var ts[16];
-    store64(&ts, 0);
-    store64(&ts + 8, 0);
     var tsp = &ts;
-    if (block < 0) { tsp = 0; }
+    if (ms < 0) { tsp = 0; }
+    else {
+        store64(&ts, ms / 1000);
+        store64(&ts + 8, (ms % 1000) * 1000000);
+    }
     var nr = sys_kevent(load64(rt), 0, 0, &evb, _KEV_BATCH, tsp);
     var ei = 0;
     while (ei < nr) {
@@ -331,13 +423,7 @@ fn _async_retire(rt, t): i64 {
     store64(t + 56, 0);
     store64(t + 48, 0 - 1);
     if (bits != 0) {
-        var left = _async_kev_mask(rt, ident);
-        if ((bits & _KEV_READ) != 0) {
-            if ((left & _KEV_READ) == 0) { _async_kev_change(kq, ident, _KEVF_READ, _EV_DELETE, 0, 0); }
-        }
-        if ((bits & _KEV_WRITE) != 0) {
-            if ((left & _KEV_WRITE) == 0) { _async_kev_change(kq, ident, _KEVF_WRITE, _EV_DELETE, 0, 0); }
-        }
+        _async_kev_unregister(rt, ident, bits);
         if ((bits & _KEV_PROC) != 0) { _async_kev_change(kq, ident, _KEVF_PROC, _EV_DELETE, 0, 0); }
     }
     if (own >= 0) { _async_kev_change(kq, own, _KEVF_TIMER, _EV_DELETE, 0, 0); }
@@ -609,7 +695,7 @@ fn async_run_process(rt, path, argv, envp, ms): i64 {
 
 # Park until `fd` is WRITABLE (EVFILT_WRITE). Mirror of the epoll backend.
 fn async_wait_writable(rt, fd): i64 {
-    return _async_kev_register(rt, fd, 4);
+    return _async_kev_register(rt, fd, 4, 0 - 1);
 }
 
 # Async TCP connect: not provided on macOS (no non-blocking BSD connect on this reactor yet) —
@@ -624,9 +710,18 @@ fn async_accept(rt, listen_fd): i64 {
     return 0;
 }
 
-# recv task: a plain read inline in the task (no park). v6.4.39.
+# recv task: a plain read inline in the task (no park). v6.4.39. At most 1 GiB per request:
+# Darwin refuses a read(2) or write(2) over INT_MAX (-EINVAL, nothing moved), and a short count
+# is this verb's answer anyway. CHANGELOG [6.7.19]
 fn _async_recv_task(ctx): i64 {
-    return sys_read(load64(ctx + 8), load64(ctx + 16), load64(ctx + 24));
+    return sys_read(load64(ctx + 8), load64(ctx + 16), _asm_rw_chunk(load64(ctx + 24)));
+}
+
+# The most one socket read or write of the verbs here asks for: 1 GiB (lib/io.cyr's
+# _io_rw_chunk, inline: this peer does not include io.cyr). CHANGELOG [6.7.19]
+fn _asm_rw_chunk(n): i64 {
+    if (n > 1073741824) { return 1073741824; }
+    return n;
 }
 # Async single-shot recv: spawn a task that reads into buf; task_join yields the byte count.
 # Returns the task handle, or 0 if an allocation is refused. v6.4.39.
@@ -643,7 +738,7 @@ fn async_recv(rt, fd, buf, len): i64 {
 # send task: one write inline in the task (no park). v6.4.39. Through the SO_NOSIGPIPE leaf, so a
 # reset peer answers -EPIPE instead of killing the process with SIGPIPE. CHANGELOG [6.6.16]
 fn _async_send_task(ctx): i64 {
-    return _fd_write_nosigpipe(load64(ctx + 8), load64(ctx + 16), load64(ctx + 24));
+    return _fd_write_nosigpipe(load64(ctx + 8), load64(ctx + 16), _asm_rw_chunk(load64(ctx + 24)));
 }
 # Async single-shot send: spawn a task that writes from buf; task_join yields the byte count.
 # Returns the task handle, or 0 if an allocation is refused. v6.4.39.
@@ -710,7 +805,9 @@ fn async_await_readable(fd): i64 {
 # deletes or modifies its registration after each wake. A wake already wakes EVERY waiter on
 # (ident, filter), so one delivery is all a registration is for; a later park re-adds it.
 # CHANGELOG [6.6.11]
-fn _async_kev_register(rt, fd, events): i64 {
+# 6.7.21: `ms` >= 0 gives the park a deadline (`_async_expire` ends it, deleting the filters no
+# other waiter holds); < 0 none.
+fn _async_kev_register(rt, fd, events, ms): i64 {
     var cur = load64(rt + 40);
     if (cur == 0) { return 0 - 1; }
     var kq = load64(rt);
@@ -721,28 +818,129 @@ fn _async_kev_register(rt, fd, events): i64 {
         if ((events & _KEV_WRITE) != 0) { rc = _async_kev_change(kq, fd, _KEVF_WRITE, fl, 0, 0); }
     }
     if (rc < 0) { return 0 - 1; }   # not parked: a caller that sees -1 can fall back to blocking I/O
-    return _async_kev_park(rt, fd, events);
+    _async_kev_park(rt, fd, events);
+    store64(cur + 64, _async_deadline_ns(ms));
+    return 0;
 }
 
 # Park until `fd` is READABLE. Mirror of the epoll backend's async_wait_fd.
 fn async_wait_fd(rt, fd): i64 {
-    return _async_kev_register(rt, fd, 1);
+    return _async_kev_register(rt, fd, 1, 0 - 1);
 }
 
 # Park until `fd` is readable OR writable. On kqueue this is two independent filter
 # registrations on one ident — no union mask, no -EEXIST, unlike epoll.
 fn async_wait_rw(rt, fd): i64 {
-    return _async_kev_register(rt, fd, 5);
+    return _async_kev_register(rt, fd, 5, 0 - 1);
 }
 
-# v6.5.26 — one direction of a byte relay. The same body as every backend (lib/async.cyr
-# explains why no park): read once, write what was read. Returns bytes WRITTEN, 0 on clean EOF.
-# The write takes the SO_NOSIGPIPE leaf (a reset socket answers -EPIPE; a pipe keeps write(2)).
-# CHANGELOG [6.6.16]
+# Park until `fd` is readable or `ms` milliseconds pass (`ms` < 0: no deadline); async_timed_out
+# tells which. Mirror of the epoll backend's (lib/async.cyr states the contract). 6.7.21.
+fn async_wait_fd_ms(rt, fd, ms): i64 {
+    return _async_kev_register(rt, fd, 1, ms);
+}
+
+# Park until `fd` is writable or `ms` milliseconds pass (`ms` < 0: no deadline). 6.7.21.
+fn async_wait_writable_ms(rt, fd, ms): i64 {
+    return _async_kev_register(rt, fd, 4, ms);
+}
+
+# Park until `fd` is readable or writable, or `ms` milliseconds pass (`ms` < 0: no deadline).
+# 6.7.21.
+fn async_wait_rw_ms(rt, fd, ms): i64 {
+    return _async_kev_register(rt, fd, 5, ms);
+}
+
+# 1 when the current task's last park ended at its deadline, else 0 (0 outside a running task).
+# Mirror of the epoll backend's. 6.7.21.
+fn async_timed_out(rt): i64 {
+    var cur = load64(rt + 40);
+    if (cur == 0) { return 0; }
+    return load64(cur + 72);
+}
+
+# v6.5.26 — one direction of a byte relay. The same contract as every backend (lib/async.cyr
+# states it and why no park): read once, then write what was read — a short write resumes at the
+# remainder, -EINTR resumes, a write answering 0 is -EIO (-5). A would-block write (-EAGAIN,
+# Darwin's 35, on a NON-BLOCKING `wfd`) stops as sendfile does when the source can be moved back (a
+# regular file or a block device, put back by what was read and not written): the bytes `wfd`
+# took, or -EAGAIN (-35) when none. Any other source waits until `wfd` is writable (fd_wait_ready:
+# BSD poll, the wait async_await_readable_ms is built on) and writes everything it read. On a
+# BLOCKING `wfd` -EAGAIN is SO_SNDTIMEO's expiry and the answer: a send timeout ends the relay with
+# its errno. Returns the count relayed (the source's advance), 0 at a clean EOF, or the read's or
+# the write side's negative errno (after a partial write the errno only). 6.7.21's D3: 6.7.20's a16
+# waited at every would-block, so a file relayed into a socket whose peer never reads never
+# returned. CHANGELOG [6.7.21]
+# The read asks for at most 1 GiB (_asm_rw_chunk): one over INT_MAX is -EINVAL on Darwin.
+# CHANGELOG [6.7.19]
 fn async_relay_once(rt, rfd, wfd, buf, len): i64 {
-    var n = sys_read(rfd, buf, len);
+    var n = sys_read(rfd, buf, _asm_rw_chunk(len));
     if (n <= 0) { return n; }
-    return _fd_write_nosigpipe(wfd, buf, n);
+    return _asm_relay_write_all(rfd, wfd, buf, n);
+}
+
+# Write the `n` bytes of `buf` read from `rfd` to `wfd` for async_relay_once: `n`; or, stopped at
+# a would-block with `rfd` moved back (6.7.21's D3), the bytes written, -EAGAIN for none; or the
+# write side's negative errno. The write takes the SO_NOSIGPIPE leaf (a reset socket answers
+# -EPIPE; a pipe keeps write(2)). CHANGELOG [6.6.16]
+fn _asm_relay_write_all(rfd, wfd, buf, n): i64 {
+    var off = 0;
+    while (off < n) {
+        var w = _fd_write_nosigpipe(wfd, buf + off, n - off);
+        if (w > 0) {
+            off = off + w;                               # short: resume at the remainder
+        } else {
+            var e = _asm_relay_stall(rfd, wfd, w, n - off);
+            if (e == 1) {                                # stopped: rfd gave back n - off
+                if (off > 0) { return off; }
+                return w;                                # -EAGAIN: nothing taken
+            }
+            if (e < 0) { return e; }
+        }
+    }
+    return n;
+}
+
+# After a write to `wfd` that moved nothing (`w` <= 0), `k` bytes of the read unwritten: 0 to
+# write again, 1 when the relay stops (a would-block, `rfd` moved back by `k`), or the negative
+# errno the relay answers. -EINTR writes again; -EAGAIN (35) on a non-blocking `wfd` stops when
+# _asm_relay_unread moves `rfd` back, else waits until `wfd` is writable, without a timeout; 0 for
+# a non-empty write is -EIO, as sock_send_all.
+# ⛔ -EAGAIN on a BLOCKING `wfd` is SO_SNDTIMEO's expiry, never a would-block, so it is the
+# answer: waiting it out hung a relay a program had bounded with sock_set_send_timeout.
+# CHANGELOG [6.7.20]
+fn _asm_relay_stall(rfd, wfd, w, k): i64 {
+    if (w == 0) { return 0 - 5; }                       # EIO
+    if (w == 0 - 4) { return 0; }                       # EINTR: nothing written, write again
+    if (w != 0 - 35) { return w; }                      # anything but EAGAIN is the answer
+    var fl = sys_fcntl(wfd, 3, 0);                      # F_GETFL
+    if (fl >= 0) {
+        if ((fl & _fd_o_nonblock()) == 0) { return w; } # blocking: the send timeout expired
+    }
+    if (_asm_relay_unread(rfd, k) == 1) { return 1; }   # D3: stop, as sendfile does
+    var r = fd_wait_ready(wfd, 1, 0 - 1);
+    if (r == 0 - 4) { return 0; }                       # EINTR: write (or wait) again
+    if (r < 0) { return r; }
+    return 0;                                           # writable, or an error the write reports
+}
+
+# 1 when the relay's source `rfd` was moved back by `k` bytes — the unwritten tail of its read —
+# else 0, the position untouched. Only a regular file or a block device: Darwin seeks a character
+# device without moving its stream (measured on ecb and ach: /dev/urandom read 5 bytes, lseek
+# answered 5 and the seek back to 0 answered 0), so fstat's type decides first; a pipe, a socket
+# or a terminal answers lseek -ESPIPE. The seek back must land at `cur - k`. 6.7.21's D3.
+# CHANGELOG [6.7.21]
+fn _asm_relay_unread(rfd, k): i64 {
+    var st[256];
+    if (sys_fstat(rfd, &st) < 0) { return 0; }
+    var fmt = load32(&st + STAT_MODE) & 0xF000;
+    if (fmt != 0x8000 && fmt != 0x6000) { return 0; }   # neither S_IFREG nor S_IFBLK
+    var cur = sys_lseek(rfd, 0, 1);                     # SEEK_CUR
+    if (cur < k) { return 0; }
+    var to = sys_lseek(rfd, cur - k, 0);                # SEEK_SET
+    if (to == cur - k) { return 1; }
+    if (to >= 0) { sys_lseek(rfd, cur, 0); }            # landed elsewhere: put it back
+    return 0;
 }
 
 # Run `fp(arg)` in a forked child and wait at most `ms` milliseconds for its 8-byte result

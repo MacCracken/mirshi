@@ -1,0 +1,365 @@
+# sort.cyr — stable sorts with a fixed comparison order (6.7.21)
+# Usage: include "lib/sort.cyr"
+#
+# vec_sort_by (lib/vec.cyr) is introsort: equal keys come out in an order the algorithm picks.
+# These keep equal keys in their INPUT order, and they work on a vec, on a raw word array, on
+# an array of esize-byte records and on a raw f64 array:
+#   - sort_stable_words(ptr, n, tmp, cmp, ctx): n words at ptr, cmp(ctx, a, b) gets the words;
+#   - sort_stable_sized(ptr, n, esize, tmp, cmp, ctx): n records of esize bytes, cmp(ctx, pa, pb)
+#     gets pointers to two records (into ptr or tmp, valid during the call only);
+#   - f64_sort_stable(ptr, n, tmp): n f64s by IEEE 754 totalOrder (Rust's f64::total_cmp), with
+#     no comparator call: -NaN < -inf < ... < -0.0 < +0.0 < ... < inf < NaN, NaNs by payload (the
+#     array holds each value's key while it sorts, and its bits again when it returns);
+#   - vec_sort_stable_by(v, cmp) / vec_sort_stable_by_a(a, v, cmp): a vec, with vec_sort_by's
+#     cmp(a, b) (no context); the n-word scratch comes from default_alloc() / Allocator `a`.
+# cmp answers negative when its first element orders first, 0 on a tie, positive after; only the
+# sign is read. On the word forms cmp == 0 is signed i64 order, the compare inline.
+# The slice forms take the caller's scratch: n words / n * esize bytes at tmp, not overlapping
+# the array. They allocate nothing.
+#
+# ⛔ THE COMPARISON ORDER IS THE CONTRACT, fixed across releases, so a port can transcribe a
+# comparator that is no total order (a float key under partial_cmp, a NaN equal to every key)
+# and a model can compute the same answer. A bottom-up merge sort: run widths w = 1, 2, 4, ...
+# while w < n; at width w the runs [i, i + w) and [i + w, min(i + 2w, n)) are merged for
+# i = 0, 2w, 4w, ... (a last run with no partner is carried over). A merge compares the heads
+# of its two runs as cmp(r, l), r the right run's head and l the left's, takes r only when the
+# answer is NEGATIVE and l otherwise, and once a run is spent copies the rest of the other with
+# no comparison. No pre-scan, no insertion-sort cutoff, no galloping. So [1.0, NaN, 2.0] sorted
+# descending by partial_cmp gives [2.0, 1.0, NaN], and [0.5, NaN, 0.25, 0.75] gives
+# [0.75, 0.5, NaN, 0.25]. Whatever the comparator answers, the result is a permutation of the
+# input: no fault, no endless loop. n * ceil(log2 n) comparisons at most.
+# (issues/archived/2026-11-11-no-stable-sort.md) CHANGELOG [6.7.21]
+#
+# ALLOCATION: a refusal is a return value, never an abort. Every form answers 0, or -1 with the
+# array unchanged: n < 0, a null array / scratch (a refused allocation) when n >= 2, a scratch
+# overlapping the array, esize <= 0 or n * esize past i64, a sized sort without cmp, and the vec
+# forms when the allocator refuses the scratch (or `a` / `v` is 0). The vec forms give the
+# scratch back with free_via — a no-op on the bump allocator (default_alloc(), so
+# vec_sort_stable_by), whose blocks come back only at alloc_reset: a program that sorts in a
+# loop passes a freeing Allocator, or its own scratch to sort_stable_words(vec's data, n, ...).
+# Not thread-safe on one array; nothing global is written.
+#
+# >>> include "lib/sort.cyr"
+# >>> var v = vec_new();
+# >>> vec_push(v, (2 << 32) | 0); vec_push(v, (1 << 32) | 1); vec_push(v, (2 << 32) | 2);
+# >>> vec_sort_stable_by(v, 0);
+# >>> var r = vec_get(v, 0) >> 32;
+# === 1
+include "lib/alloc.cyr"
+include "lib/fnptr.cyr"
+include "lib/vec.cyr"
+
+# 1 when a sort of `bytes` bytes at p may use the scratch at t: neither is 0 and the two ranges
+# do not overlap.
+fn _srt_room(p, t, bytes): i64 {
+    if (p == 0) { return 0; }
+    if (t == 0) { return 0; }
+    if (t < p + bytes) {
+        if (p < t + bytes) { return 0; }
+    }
+    return 1;
+}
+
+# One pass at width w over n words: s's runs [i, i + w) and [i + w, min(i + 2w, n)) merged into
+# d, i = 0, 2w, 4w, ...; the right head r is taken only when cmp(ctx, r, l) < 0, l the left head.
+# Each pass is one fn with its merges inline, one fn per comparison kind (_srt_pass_c2 / _i below):
+# the merge step runs n * log2 n times, so it pays neither a call per merge nor a test of the kind.
+fn _srt_pass_c3(s, d, n, w, cmp, ctx): i64 {
+    var i = 0;
+    while (i < n) {
+        var mid = i + w;
+        if (mid > n) { mid = n; }
+        var hi = mid + w;
+        if (hi > n) { hi = n; }
+        var pa = s + i * 8;
+        var ea = s + mid * 8;
+        var pb = ea;
+        var eb = s + hi * 8;
+        var pd = d + i * 8;
+        while (pa < ea) {
+            if (pb >= eb) { break; }
+            var l = load64(pa);
+            var r = load64(pb);
+            if (fncall3(cmp, ctx, r, l) < 0) {
+                store64(pd, r);
+                pb = pb + 8;
+            } else {
+                store64(pd, l);
+                pa = pa + 8;
+            }
+            pd = pd + 8;
+        }
+        while (pa < ea) {
+            store64(pd, load64(pa));
+            pa = pa + 8;
+            pd = pd + 8;
+        }
+        while (pb < eb) {
+            store64(pd, load64(pb));
+            pb = pb + 8;
+            pd = pd + 8;
+        }
+        i = hi;
+    }
+    return 0;
+}
+
+# _srt_pass_c3 with vec_sort_by's cmp(r, l), no context.
+fn _srt_pass_c2(s, d, n, w, cmp): i64 {
+    var i = 0;
+    while (i < n) {
+        var mid = i + w;
+        if (mid > n) { mid = n; }
+        var hi = mid + w;
+        if (hi > n) { hi = n; }
+        var pa = s + i * 8;
+        var ea = s + mid * 8;
+        var pb = ea;
+        var eb = s + hi * 8;
+        var pd = d + i * 8;
+        while (pa < ea) {
+            if (pb >= eb) { break; }
+            var l = load64(pa);
+            var r = load64(pb);
+            if (fncall2(cmp, r, l) < 0) {
+                store64(pd, r);
+                pb = pb + 8;
+            } else {
+                store64(pd, l);
+                pa = pa + 8;
+            }
+            pd = pd + 8;
+        }
+        while (pa < ea) {
+            store64(pd, load64(pa));
+            pa = pa + 8;
+            pd = pd + 8;
+        }
+        while (pb < eb) {
+            store64(pd, load64(pb));
+            pb = pb + 8;
+            pd = pd + 8;
+        }
+        i = hi;
+    }
+    return 0;
+}
+
+# _srt_pass_c3 in signed i64 order, the compare inline (r is taken when r < l).
+fn _srt_pass_i(s, d, n, w): i64 {
+    var i = 0;
+    while (i < n) {
+        var mid = i + w;
+        if (mid > n) { mid = n; }
+        var hi = mid + w;
+        if (hi > n) { hi = n; }
+        var pa = s + i * 8;
+        var ea = s + mid * 8;
+        var pb = ea;
+        var eb = s + hi * 8;
+        var pd = d + i * 8;
+        while (pa < ea) {
+            if (pb >= eb) { break; }
+            var l = load64(pa);
+            var r = load64(pb);
+            if (r < l) {
+                store64(pd, r);
+                pb = pb + 8;
+            } else {
+                store64(pd, l);
+                pa = pa + 8;
+            }
+            pd = pd + 8;
+        }
+        while (pa < ea) {
+            store64(pd, load64(pa));
+            pa = pa + 8;
+            pd = pd + 8;
+        }
+        while (pb < eb) {
+            store64(pd, load64(pb));
+            pb = pb + 8;
+            pd = pd + 8;
+        }
+        i = hi;
+    }
+    return 0;
+}
+
+# The bottom-up passes over n words at p (n >= 2), alternating between p and tmp; the result is
+# copied back to p when the last pass wrote tmp. kind 0: cmp(a, b); 1: cmp(ctx, a, b); 2: signed
+# i64, inline.
+fn _srt_words(p, n, tmp, kind, cmp, ctx): i64 {
+    var s = p;
+    var d = tmp;
+    var w = 1;
+    while (w < n) {
+        if (kind == 1) { _srt_pass_c3(s, d, n, w, cmp, ctx); }
+        elif (kind == 0) { _srt_pass_c2(s, d, n, w, cmp); }
+        else { _srt_pass_i(s, d, n, w); }
+        var t = s;
+        s = d;
+        d = t;
+        w = w * 2;
+    }
+    if (s != p) {
+        var j = 0;
+        while (j < n) {
+            store64(p + j * 8, load64(s + j * 8));
+            j = j + 1;
+        }
+    }
+    return 0;
+}
+
+# Each of the n f64 bit patterns at p to its totalOrder key, bits ^ ((0 - (bits >> 63)) >> 1) (the
+# low 63 bits flipped when the sign is set; Rust's f64::total_cmp): the keys compare as signed i64
+# in totalOrder. The map is its own inverse (the sign bit is kept), so a second call restores the
+# bits.
+fn _srt_f64_keys(p, n): i64 {
+    var q = p;
+    var e = p + n * 8;
+    while (q < e) {
+        var b = load64(q);
+        store64(q, b ^ ((0 - (b >> 63)) >> 1));
+        q = q + 8;
+    }
+    return 0;
+}
+
+# Copy n bytes from s to d (non-overlapping): a word at a time when both are 8-aligned, else 4
+# bytes at a time when both are 4-aligned, then the byte tail. Never a wider access than both
+# pointers' alignment.
+fn _srt_cp(d, s, n): i64 {
+    var i = 0;
+    if (((d | s) & 7) == 0) {
+        while (i + 8 <= n) {
+            store64(d + i, load64(s + i));
+            i = i + 8;
+        }
+    } elif (((d | s) & 3) == 0) {
+        while (i + 4 <= n) {
+            store32(d + i, load32(s + i));
+            i = i + 4;
+        }
+    }
+    while (i < n) {
+        store8(d + i, load8(s + i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# One pass at width w over n records of es bytes, as _srt_pass_c3: the right head is taken only
+# when cmp(ctx, pr, pl) < 0.
+fn _srt_pass_s(s, d, n, w, es, cmp, ctx): i64 {
+    var i = 0;
+    while (i < n) {
+        var mid = i + w;
+        if (mid > n) { mid = n; }
+        var hi = mid + w;
+        if (hi > n) { hi = n; }
+        var pa = s + i * es;
+        var ea = s + mid * es;
+        var pb = ea;
+        var eb = s + hi * es;
+        var pd = d + i * es;
+        while (pa < ea) {
+            if (pb >= eb) { break; }
+            if (fncall3(cmp, ctx, pb, pa) < 0) {
+                _srt_cp(pd, pb, es);
+                pb = pb + es;
+            } else {
+                _srt_cp(pd, pa, es);
+                pa = pa + es;
+            }
+            pd = pd + es;
+        }
+        # one run is spent: the rest of the other follows at pd
+        if (pa < ea) { _srt_cp(pd, pa, ea - pa); }
+        if (pb < eb) { _srt_cp(pd, pb, eb - pb); }
+        i = hi;
+    }
+    return 0;
+}
+
+# The bottom-up passes over n records of es bytes at p (n >= 2), as _srt_words.
+fn _srt_sized(p, n, es, tmp, cmp, ctx): i64 {
+    var s = p;
+    var d = tmp;
+    var w = 1;
+    while (w < n) {
+        _srt_pass_s(s, d, n, w, es, cmp, ctx);
+        var t = s;
+        s = d;
+        d = t;
+        w = w * 2;
+    }
+    if (s != p) { _srt_cp(p, s, n * es); }
+    return 0;
+}
+
+# Sort the n words at ptr stably by cmp(ctx, a, b) (cmp 0: signed i64 order, inline), with
+# tmp's n words as scratch. 0, or -1 with the array unchanged (n < 0; ptr or tmp 0, or the two
+# overlapping, when n >= 2). The comparison order is this file's contract.
+fn sort_stable_words(ptr, n, tmp, cmp, ctx): i64 {
+    if (n < 0) { return 0 - 1; }
+    if (n < 2) { return 0; }
+    if (n > 0x7FFFFFFFFFFFFFFF / 8) { return 0 - 1; }
+    if (_srt_room(ptr, tmp, n * 8) == 0) { return 0 - 1; }
+    var kind = 1;
+    if (cmp == 0) { kind = 2; }
+    return _srt_words(ptr, n, tmp, kind, cmp, ctx);
+}
+
+# Sort the n records of esize bytes at ptr stably by cmp(ctx, pa, pb) (pointers to two records,
+# into ptr or tmp), with tmp's n * esize bytes as scratch. 0, or -1 with the array unchanged
+# (n < 0, esize <= 0, n * esize past i64, cmp 0; ptr or tmp 0, or the two overlapping, when
+# n >= 2). The comparison order is this file's contract.
+fn sort_stable_sized(ptr, n, esize, tmp, cmp, ctx): i64 {
+    if (n < 0) { return 0 - 1; }
+    if (esize <= 0) { return 0 - 1; }
+    if (cmp == 0) { return 0 - 1; }
+    if (n < 2) { return 0; }
+    if (n > 0x7FFFFFFFFFFFFFFF / esize) { return 0 - 1; }
+    if (_srt_room(ptr, tmp, n * esize) == 0) { return 0 - 1; }
+    return _srt_sized(ptr, n, esize, tmp, cmp, ctx);
+}
+
+# Sort the n f64s (bit patterns) at ptr stably by IEEE 754 totalOrder (f64::total_cmp: -NaN <
+# -inf < -0.0 < +0.0 < inf < NaN), the key compared inline, with tmp's n words as scratch. 0, or
+# -1 with the array unchanged (as sort_stable_words).
+fn f64_sort_stable(ptr, n, tmp): i64 {
+    if (n < 0) { return 0 - 1; }
+    if (n < 2) { return 0; }
+    if (n > 0x7FFFFFFFFFFFFFFF / 8) { return 0 - 1; }
+    if (_srt_room(ptr, tmp, n * 8) == 0) { return 0 - 1; }
+    # equal keys are equal bits, so sorting the keys in signed order is the stable sort on the key
+    _srt_f64_keys(ptr, n);
+    _srt_words(ptr, n, tmp, 2, 0, 0);
+    _srt_f64_keys(ptr, n);
+    return 0;
+}
+
+# Sort vec v stably by vec_sort_by's cmp(a, b) (cmp 0: signed i64 order, inline), with n words
+# of scratch from Allocator `a`, given back with free_via. 0, or -1 with the vec unchanged when
+# `a` or `v` is 0 or the allocator refuses. Fewer than 2 elements allocate nothing.
+fn vec_sort_stable_by_a(a, v, cmp): i64 {
+    if (a == 0) { return 0 - 1; }
+    if (v == 0) { return 0 - 1; }
+    var n = load64(v + 8);
+    if (n < 2) { return 0; }
+    var t = alloc_via(a, n * 8);
+    if (t == 0) { return 0 - 1; }
+    var kind = 0;
+    if (cmp == 0) { kind = 2; }
+    _srt_words(load64(v), n, t, kind, cmp, 0);
+    free_via(a, t);
+    return 0;
+}
+
+# vec_sort_stable_by_a through default_alloc(): 0, or -1 with the vec unchanged when the scratch
+# is refused. The bump allocator keeps the n-word scratch until alloc_reset.
+fn vec_sort_stable_by(v, cmp): i64 {
+    return vec_sort_stable_by_a(default_alloc(), v, cmp);
+}

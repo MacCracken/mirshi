@@ -29,8 +29,8 @@ jobs:
           set -e
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSf --retry 5 --retry-all-errors -o "$RUNNER_TEMP/install.sh" https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve dependencies
@@ -98,13 +98,15 @@ jobs:
         # timing) so a regression is diagnosable.
         run: bash scripts/it/groupstop.sh
 
-      - name: Supervisor hardening (heap bound + hung-child cleanup)
+      - name: Supervisor hardening (heap bound, hung-child cleanup, traced or not run)
         # 0.6.0 hardening of the SUPERVISOR's own robustness against a hung/abusive
         # child: (1) a child that loops the emulated uptime_ms#40 must not grow
         # mirshi's heap without bound (the per-call dispatcher alloc leak — a child-
         # driven supervisor-OOM, now a one-time static buffer); (2) terminating mirshi
         # while the child is stuck must leave no orphan and no zombie (PTRACE_O_EXITKILL;
-        # no watchdog needed). Same ptrace requirements as the M0/M1/M2 steps.
+        # no watchdog needed); (3) since 1.14.0, a program mirshi cannot trace is not run,
+        # and a launcher that blocks SIGTRAP does not keep it from being traced (python3).
+        # Same ptrace requirements as the M0/M1/M2 steps.
         run: bash scripts/it/supervisor_hardening.sh
 
       - name: Allocation-clean hot path (0-alloc per syscall)
@@ -227,17 +229,18 @@ jobs:
         run: bash scripts/it/timerfd.sh
 
       - name: Epoll — epoll_create#19 / epoll_ctl#20 (v1.7.0)
-        # v1.7.0 I/O-mux (BITE 4): agnos epoll#19/#20 are supervisor-emulated — a per-child instance slot
-        # holds up to 8 watched RAW agnos ids (sockets/signalfds/timerfds resolved fresh at wait time).
-        # epoll_create hands out an EPOLL_BASE+slot id; epoll_ctl op1=ADD (dedup, 8-cap) / op2=CLEAR;
-        # close#6 frees the instance. Proves create/ctl/close semantics (epoll_wait#21 is BITE 5). Same-uid.
+        # Supervisor-emulated: a per-child instance slot holds up to 128 watches (v1.14.0, the agnos 1.57.17
+        # form). epoll_ctl op 1 = watch a fd of the 32-entry table or one of mirshi's event ids for input,
+        # op 2 = clear, op 3 = SET one target's interest / delete it; close#6 frees the instance. Proves
+        # what each op takes and refuses, the instance cap and the slot recycle. Same-uid.
         run: bash scripts/it/epoll.sh
 
       - name: Epoll_wait — epoll_wait#21 keystone (v1.7.0)
-        # v1.7.0 I/O-mux (BITE 5): the heterogeneous bounded-yield readiness engine. One epoll set watches
-        # a timerfd (supervisor deadline) + a signalfd (supervisor mask) + a socket (ppoll the supervisor-
-        # held host fd) and wakes on whichever fires, returning the raw watched id + EPOLLIN. Never parks
-        # (single-threaded supervisor). The roadmap gate (epoll set + timerfd) + best-effort socket. Same-uid.
+        # One epoll set watches a timerfd (supervisor deadline) + a signalfd (supervisor mask) + sockets (ppoll
+        # of the supervisor-held host fds) and wakes on whichever fires. The untimed call is a bounded yield;
+        # the timed one (v1.14.0) waits for its a4 ms, never less, or until an event or a signal. Five processes
+        # that wait at once cost a sixth nothing, beside busy ones too, and use next to no CPU. Sockets by EP_TCP | id:
+        # input, output, the peer's FIN, an echo server that waits without a limit (python3). Same-uid.
         run: bash scripts/it/epoll_wait.sh
 
       - name: Flock — getuid#15 + flock#59 (v1.8.0)
@@ -273,6 +276,12 @@ jobs:
         # argument order (the stdlib's support probe), a 250 ms ceiling answering 0 on time against a peer that
         # stops reading (not #48's ~8 s window), and the stdlib's own socket write path with no ENOSYS line.
         run: bash scripts/it/send_dl.sh
+
+      - name: Net band — sock_connect#47's deadline + power_source#114 (v1.14.0)
+        # v1.14.0 (agnos 1.57.18): a connect bounded by the caller's own ms, and one that does not wait and is
+        # finished by epoll — connected, refused, and going nowhere (a listener whose queue is full). Then the
+        # stdlib's net_connect_nb / fd_wait_ready / sys_chdir / sys_getcwd / sys_fsync, which ask #114 first. python3.
+        run: bash scripts/it/net_connect_dl.sh
 
       - name: Child churn — release + orphan reaping (v1.12.3)
         # v1.12.3: many short-lived children. A dead child's host sockets are closed and its slots freed (40

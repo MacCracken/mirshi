@@ -18,11 +18,12 @@
 #
 # Public API
 # ----------
-#   fn sha1(data, len, digest_out)
+#   fn sha1(data, len, digest_out) -> 0 / -1
 #     Hashes `data[0..len)` with FIPS 180-4 SHA-1 and writes the
 #     20-byte digest to `digest_out`. Digest is big-endian
 #     (network byte order) per FIPS 180-4 §5.3.1. Caller allocates
-#     the 20-byte output buffer.
+#     the 20-byte output buffer. Returns 0, or -1 for a negative
+#     `len` (digest untouched). Allocates nothing (6.7.19).
 #
 # Implementation note
 # -------------------
@@ -36,139 +37,139 @@
 include "lib/alloc.cyr"
 include "lib/string.cyr"
 
+# The padded tail: the message's last partial block, the 0x80 pad byte, the zeros and the 64-bit
+# bit length fill one 64-byte block, or two when the partial block holds more than 55 bytes.
+const _SHA1_TAIL = 128;
+
 fn _sha1_rotl32(x, n): i64 {
     x = x & 0xFFFFFFFF;
     return ((x << n) | (x >> (32 - n))) & 0xFFFFFFFF;
 }
 
-# Compute the FIPS 180-4 SHA-1 message digest of `data[0..len)`.
-# Writes 20 bytes of big-endian digest to `digest_out` (caller-
-# allocated). Returns 0, or -1 (digest_out untouched) when its working buffers cannot be
-# allocated (6.6.10 — it wrote through a failed alloc). NOT a collision-resistant primitive —
-# see module header for the safer alternatives.
-fn sha1(data, len, digest_out): i64 {
-    # FIPS 180-4 §5.3.1 — SHA-1 initial hash values H(0).
-    var h0 = 0x67452301;
-    var h1 = 0xEFCDAB89;
-    var h2 = 0x98BADCFE;
-    var h3 = 0x10325476;
-    var h4 = 0xC3D2E1F0;
-
-    # FIPS 180-4 §5.1.1 — padding: append 0x80, zero-pad to
-    # length ≡ 56 (mod 64), then append 64-bit big-endian length
-    # in bits.
-    var msg_len = len + 1 + 8;
-    var pad_len = 64 - (msg_len % 64);
-    if (pad_len == 64) { pad_len = 0; }
-    var total = len + 1 + pad_len + 8;
-    var buf = alloc(total);
-    if (buf == 0) { return 0 - 1; }
-    memset(buf, 0, total);
-    memcpy(buf, data, len);
-    store8(buf + len, 0x80);
-    var bit_len = len * 8;
-    store8(buf + total - 1, bit_len & 0xFF);
-    store8(buf + total - 2, (bit_len >> 8) & 0xFF);
-    store8(buf + total - 3, (bit_len >> 16) & 0xFF);
-    store8(buf + total - 4, (bit_len >> 24) & 0xFF);
-    store8(buf + total - 5, (bit_len >> 32) & 0xFF);
-    store8(buf + total - 6, (bit_len >> 40) & 0xFF);
-    store8(buf + total - 7, (bit_len >> 48) & 0xFF);
-    store8(buf + total - 8, (bit_len >> 56) & 0xFF);
-
-    # Message schedule W[0..79]. Stored 8 bytes apart to match
-    # cyrius's native u64 load/store (each slot holds a 32-bit
-    # value in the low word).
-    var w = alloc(80 * 8);
-    if (w == 0) { return 0 - 1; }
-
-    var chunk_off = 0;
-    while (chunk_off < total) {
-        # FIPS 180-4 §6.1.2 step 1 — load W[0..15] from big-endian
-        # 32-bit words.
-        var i = 0;
-        while (i < 16) {
-            var b0 = load8(buf + chunk_off + i * 4);
-            var b1 = load8(buf + chunk_off + i * 4 + 1);
-            var b2 = load8(buf + chunk_off + i * 4 + 2);
-            var b3 = load8(buf + chunk_off + i * 4 + 3);
-            store64(w + i * 8, (b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
-            i = i + 1;
-        }
-        # FIPS 180-4 §6.1.2 step 1 (extend) — W[t] for t = 16..79.
-        i = 16;
-        while (i < 80) {
-            var v = load64(w + (i - 3) * 8) ^ load64(w + (i - 8) * 8)
-            ^ load64(w + (i - 14) * 8) ^ load64(w + (i - 16) * 8);
-            store64(w + i * 8, _sha1_rotl32(v, 1));
-            i = i + 1;
-        }
-
-        var a = h0;
-        var b = h1;
-        var c = h2;
-        var d = h3;
-        var e = h4;
-
-        # FIPS 180-4 §6.1.2 step 3 — main compression loop.
-        # f, k per 20-round block (§4.1.1 functions + §4.2.1
-        # constants).
-        i = 0;
-        while (i < 80) {
-            var f = 0;
-            var k = 0;
-            if (i < 20) {
-                f = (b & c) | ((~b) & d);
-                k = 0x5A827999;
-            } elif (i < 40) {
-                f = b ^ c ^ d;
-                k = 0x6ED9EBA1;
-            } elif (i < 60) {
-                f = (b & c) | (b & d) | (c & d);
-                k = 0x8F1BBCDC;
-            } else {
-                f = b ^ c ^ d;
-                k = 0xCA62C1D6;
-            }
-            var temp = (_sha1_rotl32(a, 5) + f + e + k + load64(w + i * 8)) & 0xFFFFFFFF;
-            e = d;
-            d = c;
-            c = _sha1_rotl32(b, 30);
-            b = a;
-            a = temp;
-            i = i + 1;
-        }
-
-        # FIPS 180-4 §6.1.2 step 4 — add compression result to
-        # running hash values.
-        h0 = (h0 + a) & 0xFFFFFFFF;
-        h1 = (h1 + b) & 0xFFFFFFFF;
-        h2 = (h2 + c) & 0xFFFFFFFF;
-        h3 = (h3 + d) & 0xFFFFFFFF;
-        h4 = (h4 + e) & 0xFFFFFFFF;
-        chunk_off = chunk_off + 64;
+# Fold the 64-byte block at `p` into the running hash hs[0..4] (five i64 slots, each a 32-bit
+# word), with w (80 i64 slots) as the message schedule. FIPS 180-4 §6.1.2.
+fn _sha1_block(hs, w, p): i64 {
+    # step 1 — load W[0..15] from big-endian 32-bit words.
+    var i = 0;
+    while (i < 16) {
+        var b0 = load8(p + i * 4);
+        var b1 = load8(p + i * 4 + 1);
+        var b2 = load8(p + i * 4 + 2);
+        var b3 = load8(p + i * 4 + 3);
+        store64(w + i * 8, (b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
+        i = i + 1;
+    }
+    # step 1 (extend) — W[t] for t = 16..79.
+    i = 16;
+    while (i < 80) {
+        var v = load64(w + (i - 3) * 8) ^ load64(w + (i - 8) * 8)
+        ^ load64(w + (i - 14) * 8) ^ load64(w + (i - 16) * 8);
+        store64(w + i * 8, _sha1_rotl32(v, 1));
+        i = i + 1;
     }
 
+    var a = load64(hs);
+    var b = load64(hs + 8);
+    var c = load64(hs + 16);
+    var d = load64(hs + 24);
+    var e = load64(hs + 32);
+
+    # step 3 — the main compression loop: f, k per 20-round block (§4.1.1 functions + §4.2.1
+    # constants).
+    i = 0;
+    while (i < 80) {
+        var f = 0;
+        var k = 0;
+        if (i < 20) {
+            f = (b & c) | ((~b) & d);
+            k = 0x5A827999;
+        } elif (i < 40) {
+            f = b ^ c ^ d;
+            k = 0x6ED9EBA1;
+        } elif (i < 60) {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8F1BBCDC;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xCA62C1D6;
+        }
+        var temp = (_sha1_rotl32(a, 5) + f + e + k + load64(w + i * 8)) & 0xFFFFFFFF;
+        e = d;
+        d = c;
+        c = _sha1_rotl32(b, 30);
+        b = a;
+        a = temp;
+        i = i + 1;
+    }
+
+    # step 4 — add the compression result to the running hash values.
+    store64(hs, (load64(hs) + a) & 0xFFFFFFFF);
+    store64(hs + 8, (load64(hs + 8) + b) & 0xFFFFFFFF);
+    store64(hs + 16, (load64(hs + 16) + c) & 0xFFFFFFFF);
+    store64(hs + 24, (load64(hs + 24) + d) & 0xFFFFFFFF);
+    store64(hs + 32, (load64(hs + 32) + e) & 0xFFFFFFFF);
+    return 0;
+}
+
+# Compute the FIPS 180-4 SHA-1 message digest of `data[0..len)`.
+# Writes 20 bytes of big-endian digest to `digest_out` (caller-
+# allocated). Returns 0, or -1 (digest_out untouched) for a negative len. NOT a
+# collision-resistant primitive — see module header for the safer alternatives.
+#
+# ⛔ 6.7.19: it ALLOCATES NOTHING. It used to copy the whole message into a padded heap buffer
+# (len + 9..72 bytes) and take a 640-byte schedule from the heap on every call — never freed on
+# the bump allocator, so every WebSocket upgrade (lib/ws_server.cyr) kept 768 B (its 60-byte key
+# + GUID pads to two blocks), and a negative len wrote the 0x80 pad byte in front of that
+# buffer. The whole blocks are now hashed where they lie, the last one or two (the tail, the pad
+# byte and the bit length) in a 128-byte stack buffer, and the schedule is a stack array.
+# CHANGELOG [6.7.19]
+fn sha1(data, len, digest_out): i64 {
+    if (len < 0) { return 0 - 1; }
+    # FIPS 180-4 §5.3.1 — SHA-1 initial hash values H(0).
+    var hs: i64[5];
+    store64(&hs, 0x67452301);
+    store64(&hs + 8, 0xEFCDAB89);
+    store64(&hs + 16, 0x98BADCFE);
+    store64(&hs + 24, 0x10325476);
+    store64(&hs + 32, 0xC3D2E1F0);
+
+    # Message schedule W[0..79], 8 bytes apart (each slot holds a 32-bit value in its low word).
+    var w: i64[80];
+
+    var full = len - (len % 64);
+    var off = 0;
+    while (off < full) {
+        _sha1_block(&hs, &w, data + off);
+        off = off + 64;
+    }
+
+    # FIPS 180-4 §5.1.1 — padding: the rem tail bytes, 0x80, zeros to length ≡ 56 (mod 64), then
+    # the 64-bit big-endian length in bits: one block when rem + 9 <= 64, else two.
+    var rem = len - full;
+    var tail[_SHA1_TAIL];
+    memset(&tail, 0, _SHA1_TAIL);
+    memcpy(&tail, data + full, rem);
+    store8(&tail + rem, 0x80);
+    var tl = 64;
+    if (rem + 9 > 64) { tl = _SHA1_TAIL; }
+    var bit_len = len * 8;
+    var j = 1;
+    while (j <= 8) {
+        store8(&tail + tl - j, (bit_len >> ((j - 1) * 8)) & 0xFF);
+        j = j + 1;
+    }
+    _sha1_block(&hs, &w, &tail);
+    if (tl == _SHA1_TAIL) { _sha1_block(&hs, &w, &tail + 64); }
+
     # FIPS 180-4 §5.3.1 — output digest big-endian.
-    store8(digest_out + 0,  (h0 >> 24) & 0xFF);
-    store8(digest_out + 1,  (h0 >> 16) & 0xFF);
-    store8(digest_out + 2,  (h0 >> 8) & 0xFF);
-    store8(digest_out + 3,   h0 & 0xFF);
-    store8(digest_out + 4,  (h1 >> 24) & 0xFF);
-    store8(digest_out + 5,  (h1 >> 16) & 0xFF);
-    store8(digest_out + 6,  (h1 >> 8) & 0xFF);
-    store8(digest_out + 7,   h1 & 0xFF);
-    store8(digest_out + 8,  (h2 >> 24) & 0xFF);
-    store8(digest_out + 9,  (h2 >> 16) & 0xFF);
-    store8(digest_out + 10, (h2 >> 8) & 0xFF);
-    store8(digest_out + 11,  h2 & 0xFF);
-    store8(digest_out + 12, (h3 >> 24) & 0xFF);
-    store8(digest_out + 13, (h3 >> 16) & 0xFF);
-    store8(digest_out + 14, (h3 >> 8) & 0xFF);
-    store8(digest_out + 15,  h3 & 0xFF);
-    store8(digest_out + 16, (h4 >> 24) & 0xFF);
-    store8(digest_out + 17, (h4 >> 16) & 0xFF);
-    store8(digest_out + 18, (h4 >> 8) & 0xFF);
-    store8(digest_out + 19,  h4 & 0xFF);
+    var q = 0;
+    while (q < 5) {
+        var h = load64(&hs + q * 8);
+        store8(digest_out + q * 4,     (h >> 24) & 0xFF);
+        store8(digest_out + q * 4 + 1, (h >> 16) & 0xFF);
+        store8(digest_out + q * 4 + 2, (h >> 8) & 0xFF);
+        store8(digest_out + q * 4 + 3,  h & 0xFF);
+        q = q + 1;
+    }
     return 0;
 }

@@ -23,7 +23,7 @@
 # Return values:
 #     1  — found; grrec + strbuf populated
 #     0  — not found
-#    -1  — /etc/group not readable
+#    -1  — /etc/group not readable (always on Windows: no database there, 6.7.20)
 #    -2  — strbuf too small
 
 include "lib/alloc.cyr"
@@ -49,14 +49,22 @@ fn grp_invalidate_cache(): i64 {
     return 0;
 }
 
+# The buffered /etc/group, or 0 when it cannot be read.
+# ⛔ CYRIUS-2026-0056: never on Windows, where "/etc/group" is DRIVE-RELATIVE (C:\etc\group) and any
+# local user may create C:\etc: a PE build has no database, so every lookup answers -1, as a missing
+# /etc/group does on Linux (lib/pwd.cyr's `_pwd_load`). CHANGELOG [6.7.20]
 fn _grp_load(): i64 {
     if (_grp_buf_len > 0) { return _grp_buf; }
+    #ifdef CYRIUS_TARGET_WIN
+    return 0;
+    #else
     if (_grp_buf == 0) { _grp_buf = alloc(GRP_BUF_MAX); }
     if (_grp_buf == 0) { return 0; }
     var n = file_read_all("/etc/group", _grp_buf, GRP_BUF_MAX);
     if (n <= 0) { return 0; }
     _grp_buf_len = n;
     return _grp_buf;
+    #endif
 }
 
 # Parse the gid field [p, end): one optional '-', then decimal digits that run to `end`. Writes
@@ -276,7 +284,7 @@ fn _grp_line_has_member(line_start, line_end, user): i64 {
 # always included, followed by supplementary groups from /etc/group.
 #
 # Errors:
-#    -1  — /etc/group not readable
+#    -1  — /etc/group not readable (always on Windows, 6.7.20)
 #    -2  — gid_buf too small (returns -(n+2) where n is the count
 #          that would have been written; caller can realloc and
 #          retry)

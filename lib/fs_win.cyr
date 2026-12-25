@@ -138,9 +138,14 @@ fn _fs_narrow(w, dst, cap): i64 {
     return o;
 }
 
-# List `path`'s entry names (cloned Strs; `.` and `..` skipped) onto `entries` — the
-# Windows arm of fs.cyr's `_dir_list_into_vec` (dir_list / dir_list_checked / the walkers
-# sit on it). 0, or -1 when the directory could not be enumerated.
+# The Windows arm of fs.cyr's `_fs_list` (dir_list / dir_list_checked / the walkers sit on it):
+# every entry but `.` and `..` through `_fs_entry`. 0, or -1 when the directory could not be
+# enumerated.
+#
+# The type is in the WIN32_FIND_DATAW it already holds (6.7.22; every entry was asked again with
+# GetFileAttributesW and, for a reparse point, FindFirstFileW): a reparse point whose tag
+# (dwReserved0 @36) is a name surrogate is a link, as is_symlink says, then the directory bit, as
+# is_dir says. CHANGELOG [6.7.22]
 #
 # ⛔ 6.6.10 — FAIL CLOSED. FindFirstFileW on "<dir>\*" answers even an EMPTY directory (its
 # `.` and `..` entries), so INVALID_HANDLE_VALUE is never "no entries": the path is missing,
@@ -154,7 +159,7 @@ fn _fs_narrow(w, dst, cap): i64 {
 # The buffers are on the STACK (they were alloc()ed and stored through unchecked — a refused
 # allocation wrote the pattern to address 0 — and never given back: the default allocator has
 # no free, and dir_walk lists every directory it visits). CHANGELOG [6.6.10], [6.6.12]
-fn _dir_list_into_vec(path: Str, entries): i64 {
+fn _fs_list(path: Str, names, types, join): i64 {
     var zb[32776];
     var pat = _fs_zpath(path, 1, &zb, 32776);          # "<path>\*", UTF-8 (6.6.12)
     if (pat == 0) { return 0 - 1; }
@@ -166,7 +171,7 @@ fn _dir_list_into_vec(path: Str, entries): i64 {
     var name8[1056];
     var more = 1;
     while (more != 0) {
-        _fs_narrow(&fd + 44, &name8, 1056);   # cFileName (UTF-16) → UTF-8
+        var nl = _fs_narrow(&fd + 44, &name8, 1056);   # cFileName (UTF-16) → UTF-8
         var skip = 0;
         if (load8(&name8) == 46) {
             if (load8(&name8 + 1) == 0) { skip = 1; }
@@ -175,7 +180,14 @@ fn _dir_list_into_vec(path: Str, entries): i64 {
             }
         }
         if (skip == 0) {
-            vec_push(entries, str_clone(str_from(&name8)));
+            var attrs = load32(&fd);
+            var ty = 8;                                     # DT_REG
+            if ((attrs & 16) != 0) { ty = 4; }              # FILE_ATTRIBUTE_DIRECTORY: DT_DIR
+            if ((attrs & 1024) != 0) {                      # FILE_ATTRIBUTE_REPARSE_POINT
+                if ((load32(&fd + 36) & 0x20000000) != 0) { ty = 10; }   # a name surrogate: DT_LNK
+            }
+            var er = _fs_entry(path, join, &name8, nl, ty, names, types);
+            if (er < 0) { syscall(61464, h); return er; }
         }
         more = syscall(61463, h, &fd);  # FindNextFileW (0 at the end OR on a failure)
     }
@@ -188,7 +200,7 @@ fn _dir_list_into_vec(path: Str, entries): i64 {
 # `dir_list_into`'s Windows arm (fs.cyr): the caller-owned-buffer lister, allocating nothing.
 # `scratch` holds the WIN32_FIND_DATAW (592 bytes; fs.cyr has already refused a scratch under
 # 1024). Returns the entry count, or -1 (could not be enumerated, or failed part-way — see
-# `_dir_list_into_vec`), -3 (names full) or -4 (offs full): truncation is an error, never a
+# `_fs_list`), -3 (names full) or -4 (offs full): truncation is an error, never a
 # short count. ⛔ 6.6.12 — there was no Windows arm: the POSIX open + getdents64 body compiled
 # for PE and answered -1 for every directory, `.` included. CHANGELOG [6.6.12]
 fn _dir_list_into_win(path: Str, scratch, names, names_cap, offs, max_entries): i64 {

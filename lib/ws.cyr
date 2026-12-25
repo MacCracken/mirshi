@@ -1,8 +1,9 @@
 # ws.cyr — WebSocket protocol (RFC 6455)
 # Usage: include "lib/ws.cyr"
-# Self-sufficient: includes syscalls.cyr, alloc.cyr, string.cyr, net.cyr and the bayan fold
-# (base64_encode — base64.cyr was folded into bayan), whose bundle carries its own requires
-# block since 6.6.19 R1. CHANGELOG [6.6.19]
+# Self-sufficient: includes syscalls.cyr, alloc.cyr, string.cyr, net.cyr (whose _net_wait_ms
+# ws_recv_frame_timeout waits through, 6.7.19) and the bayan fold (base64_encode — base64.cyr
+# was folded into bayan), whose bundle carries its own requires block since 6.6.19 R1.
+# CHANGELOG [6.6.19], [6.7.19]
 #
 # Client-side WebSocket over existing TCP connections.
 # Handles framing, masking, ping/pong, close handshake.
@@ -42,6 +43,14 @@ enum WsState {
     WS_OPEN       = 1;
     WS_CLOSING    = 2;
     WS_CLOSED     = 3;
+}
+
+# What ws_recv_frame_timeout stores through its status_out (6.7.19).
+enum WsRecvStatus {
+    WS_RECV_OK      = 0;   # a frame was read: its payload is returned
+    WS_RECV_TIMEOUT = 1;   # no frame began within the wait: nothing was read, the state is unchanged
+    WS_RECV_CLOSED  = 2;   # not OPEN, or it ended while the frame was read (a refused frame too)
+    WS_RECV_ERROR   = 3;   # the wait itself failed (agnos before 1.57.18 has none); the state is unchanged
 }
 
 # WebSocket handle layout (56 bytes)
@@ -197,9 +206,33 @@ fn _ws_header_end(buf, from, n): i64 {
     return 0 - 1;
 }
 
-# Send a WebSocket frame. Returns len (0 for an empty frame such as a ping), or -1 when the
-# connection is not OPEN, len is negative or 4 GiB or more, the CSPRNG is unavailable, or a
-# write failed.
+# 1 when a frame with `opcode` and a `len`-byte payload breaks RFC 6455 §5.5: a control frame (the
+# opcode as it goes on the wire, `opcode & 0x0F`, is 8-15: CLOSE, PING, PONG and the reserved
+# ones) carries at most 125 bytes. A conforming peer fails the connection with 1002 on a longer
+# one, so the senders here and in lib/ws_server.cyr refuse it (-EINVAL) before a byte is sent
+# (6.7.19's a7). CHANGELOG [6.7.19]
+fn _ws_control_too_long(opcode, len): i64 {
+    if ((opcode & 0x0F) < 8) { return 0; }
+    if (len > 125) { return 1; }
+    return 0;
+}
+
+# 1 when a RECEIVED frame whose first header byte is `b0` and whose payload is `len` bytes breaks
+# RFC 6455 §5.5: a control frame (`b0 & 0x0F` is 8-15: CLOSE, PING, PONG, the reserved ones) that
+# is fragmented (FIN, `b0 & 0x80`, clear) or carries over 125 bytes (_ws_control_too_long). Both
+# frame readers — ws_recv_frame here and lib/ws_server.cyr's _wss_recv_header — fail the connection
+# on it as soon as the length is known, before the mask or a payload byte is read (6.7.19's a11).
+# CHANGELOG [6.7.19]
+fn _ws_control_frame_bad(b0, len): i64 {
+    if ((b0 & 0x0F) < 8) { return 0; }
+    if ((b0 & 0x80) == 0) { return 1; }
+    return _ws_control_too_long(b0, len);
+}
+
+# Send a WebSocket frame. Returns len (0 for an empty frame such as a ping), -22 (EINVAL) for a
+# control frame over 125 bytes (_ws_control_too_long: nothing is sent, the state is unchanged), or
+# -1 when the connection is not OPEN, len is negative or 4 GiB or more, the CSPRNG is
+# unavailable, or a write failed.
 #
 # ⛔ 6.6.20: NO ALLOCATION. The masked payload used to be an alloc(len) copy taken AFTER the header
 # was on the wire: alloc(0) is 0 on every target, so every empty frame (ws_ping, ws_send_text(ws,
@@ -218,6 +251,9 @@ fn _ws_send_frame(ws, opcode, data, len): i64 {
     # accepts (CYRIUS-2026-0011) — so a frame of 4 GiB or more is refused before a byte is sent, not
     # announced as len mod 2^32 with the whole payload streamed after it. CHANGELOG [6.6.20]
     if (len > 0xFFFFFFFF) { return 0 - 1; }
+    # ⛔ 6.7.19 (a7): a CLOSE / PING / PONG over 125 bytes went out with a 16-bit length, which a
+    # conforming peer fails with 1002 — the auto-pong echoed any ping it was sent. CHANGELOG [6.7.19]
+    if (_ws_control_too_long(opcode, len) == 1) { return 0 - 22; }
     var fd = ws_fd(ws);
     var buf[4096];           # the header (<= 14 bytes), then masked payload; one write per fill
     var hlen = 0;
@@ -290,7 +326,8 @@ fn ws_send_binary(ws, data, len): i64 {
     return _ws_send_frame(ws, WS_OP_BINARY, data, len);
 }
 
-# Send ping
+# Send an empty ping frame. Returns 0, or -1 when the connection is not OPEN or the frame could not
+# be sent.
 fn ws_ping(ws): i64 {
     return _ws_send_frame(ws, WS_OP_PING, "", 0);
 }
@@ -352,7 +389,21 @@ fn _ws_recv_fail(ws): i64 {
 # Receive a WebSocket frame, returns payload pointer (caller must check opcode)
 # Sets opcode_out to the frame opcode and len_out to the payload length. Returns 0, with
 # len_out 0 and the connection CLOSED, on EOF, a read error, a short frame, a length above
-# WS_RECV_MAX_PAYLOAD, or a failed allocation.
+# WS_RECV_MAX_PAYLOAD, a control frame RFC 6455 §5.5 forbids (one over 125 bytes, or fragmented:
+# FIN clear), or a failed allocation.
+#
+# A PING is answered with a PONG echoing its payload, and a CLOSE with an empty CLOSE.
+#
+# ⛔ 6.7.19 (a11): a control frame over 125 bytes or with FIN clear was returned as a valid frame
+# and the connection left OPEN (a fragmented PING was even answered). It now fails the connection
+# as soon as its length is read — the mask and the payload are never read — and gets no pong or
+# close (_ws_control_frame_bad). CHANGELOG [6.7.19]
+#
+# ⚠ It blocks until a frame arrives. A socket-level receive timeout (sock_set_recv_timeout,
+# SO_RCVTIMEO) that expires is a READ ERROR here and ends the connection, even before a frame's
+# first byte (on Windows the socket is in an indeterminate state after one, so that is the only
+# portable answer). A bounded wait for the next frame is ws_recv_frame_timeout, which waits for
+# readiness first and reads nothing when the time passes. CHANGELOG [6.7.19]
 #
 # ⛔ CYRIUS-2026-0011 (6.6.10). The extended-length, mask and payload reads were single unchecked
 # sys_read calls: a short read (routine for any frame larger than one TCP segment) left stale
@@ -393,6 +444,7 @@ fn ws_recv_frame(ws, opcode_out, len_out): i64 {
         plen = slice_get_be(&e, 4, 4);
     }
     if (plen > WS_RECV_MAX_PAYLOAD) { return _ws_recv_fail(ws); }
+    if (_ws_control_frame_bad(h[0], plen) == 1) { return _ws_recv_fail(ws); }   # 6.7.19's a11
 
     # Read mask if present
     var mask = 0;
@@ -437,6 +489,50 @@ fn ws_recv_frame(ws, opcode_out, len_out): i64 {
     }
 
     return payload;
+}
+
+# Receive one frame, waiting at most `ms` milliseconds (0: only what is already there; < 0 or above
+# 10^12: no limit, as _net_wait_ms reads it) for it to BEGIN. The status goes through status_out (a
+# WsRecvStatus) and the frame as ws_recv_frame gives it: WS_RECV_OK returns the payload with
+# opcode_out and len_out set (a CLOSE frame included: the state is CLOSED after it, as
+# ws_recv_frame leaves it); WS_RECV_TIMEOUT returns 0 with nothing read and the connection still
+# OPEN, so the next call reads the frame that arrives later; WS_RECV_CLOSED returns 0 when the
+# connection was not OPEN or ended while the frame was read (a frame that stops part-way, or one
+# ws_recv_frame refuses — a control frame over 125 bytes or fragmented among them, 6.7.19 — stays
+# fatal: the stream position is lost); WS_RECV_ERROR returns 0 with the state unchanged when the
+# wait itself failed (an agnos kernel before 1.57.18 has none). Bytes ws_connect read past the 101 are a frame
+# already there: no wait. len_out is 0 unless a frame is returned.
+#
+# ⛔ 6.7.19 (yantra 1.2.1's filing,
+# issues/archived/2026-12-06-ws-read-timeout-between-frames-closes-the-connection.md): a client that bounded
+# its reads with sock_set_recv_timeout could not tell "no frame yet" from "the stream broke" — the
+# first expiry closed the connection for good. This waits for readiness (_net_wait_ms: poll on
+# Linux and macOS, WSAPoll on Windows, epoll on agnos) instead, so a timeout consumes nothing.
+# CHANGELOG [6.7.19]
+fn ws_recv_frame_timeout(ws, ms, opcode_out, len_out, status_out): i64 {
+    store64(len_out, 0);
+    if (ws_state(ws) != WS_OPEN) {
+        store64(status_out, WS_RECV_CLOSED);
+        return 0;
+    }
+    if (load64(ws + 32) == 0) {
+        var w = _net_wait_ms(ws_fd(ws), 0, ms);
+        if (w == 0) {
+            store64(status_out, WS_RECV_TIMEOUT);
+            return 0;
+        }
+        if (w < 0) {
+            store64(status_out, WS_RECV_ERROR);
+            return 0;
+        }
+    }
+    var p = ws_recv_frame(ws, opcode_out, len_out);
+    if (p == 0) {
+        store64(status_out, WS_RECV_CLOSED);
+        return 0;
+    }
+    store64(status_out, WS_RECV_OK);
+    return p;
 }
 
 # Receive text message (convenience — returns string or 0)

@@ -49,9 +49,9 @@ time_unix#46 use `0`); the exit stop maps Linux `-errno` accordingly
 | 16 | kill | EMULATE ⁴ | — | signals (v1.6.0): sets `1<<sig` in the target's pending mask; self/direct-child scope, pid 0 protected, sig 1..63; loop-level **v1.12.3:** signal 0 is the kernel's probe → 0 (authorized target, nothing posted). |
 | 17 | sigprocmask | EMULATE ⁴ | — | signals (v1.6.0): read/apply/write the caller's blocked mask (`SIG_BLOCK`/`UNBLOCK`/`SETMASK`), oldset round-trip. **v1.12.2:** `set` is required (NULL → −1, as on the kernel); `how` ≥ 2 stores the set verbatim |
 | 18 | signalfd | EMULATE ⁴ | — | signals (v1.6.0): opaque `SIGFD_BASE+slot` fd (per-child slot table). **v1.12.2, the kernel's contract:** every call is a new signalfd (fd and flags not consulted); `read#5` stores the lowest pending & watched signal — the blocked mask not consulted — as a **4-byte** number and answers 4, 0 when nothing is pending, −1 for a count < 4; `close#6` frees the slot |
-| 19 | epoll_create | EMULATE ⁵ | — | I/O-mux (v1.7.0): a per-child epoll instance (`EPOLL_BASE+slot`), an 8-watch list of raw agnos ids |
-| 20 | epoll_ctl | EMULATE ⁵ | — | I/O-mux (v1.7.0): op 1=ADD (dedup, 8-cap), op 2=CLEAR (whole list; fd ignored) **v1.12.3:** an unknown op → 0 (the kernel falls through); op 3 SET → −1 until implemented. |
-| 21 | epoll_wait | EMULATE ⁵ | — | I/O-mux (v1.7.0): heterogeneous **bounded-yield** readiness — `ppoll` sockets + mask-test signalfds + clock-test timerfds; packed 12 B events; never parks **v1.12.3:** `max < 0`, reserved bits above 32, a timed wait with room for no record, or a NULL events pointer → −1. |
+| 19 | epoll_create | EMULATE ⁵ | — | I/O-mux (v1.7.0): a per-child epoll instance (`EPOLL_BASE+slot`), 4 per process, each a list of up to 128 watches (**v1.14.0**; 8 before) |
+| 20 | epoll_ctl | EMULATE ⁵ | — | `(epfd, op, target[, events])`. **v1.14.0 (agnos 1.57.17):** op 1 = watch a fd 0..31 (or an emulated signalfd / timerfd / epoll id) for input, everything else → −1, a tagged socket handle included; op 2 = clear the whole list; op 3 = SET the target's interest from a4 (`EPOLLIN` / `EPOLLOUT` / `EPOLLRDHUP`), 0 deletes it (−1 when nothing watched it), for an open signalfd / timerfd or `EP_TCP` \| conn or listener id, anything else → −1. An unknown op → 0 (the kernel falls through) |
+| 21 | epoll_wait | EMULATE ⁵ | — | I/O-mux (v1.7.0): `ppoll` sockets + mask-test signalfds + clock-test timerfds; packed 12 B `{u32 mask; u64 target}` events, at most 128. Without `EPW_TIMED` one pass, which idles ≤ 1 ms when nothing is ready. **v1.14.0 (agnos 1.57.17):** with `EPW_TIMED` (bit 32 of `max`) a4 is the timeout in ms: 0 never idles, > 0 is never early, < 0 has no limit; a signal posted during the wait that is neither blocked nor SIGCONT → −4; the other processes run meanwhile. `max < 0`, a bit above 32, a timed wait with room for no record, or a buffer the caller cannot write → −1 at once |
 | 22 | timerfd_create | EMULATE ⁵ | — | I/O-mux (v1.7.0): a supervisor-side deadline (`TIMERFD_BASE+slot`); no real Linux timerfd |
 | 23 | timerfd_settime | EMULATE ⁵ | — | I/O-mux (v1.7.0): arm a `CLOCK_MONOTONIC` deadline (seconds; capped); `read#5` delivers the expiration count |
 | 24 | umount | ENOSYS | — | stub |
@@ -76,7 +76,7 @@ time_unix#46 use `0`); the exit stop maps Linux `-errno` accordingly
 | 44 | sched_yield | EMULATE ⁹ | — | **v1.13.0:** 0 (the ptrace stop is already a scheduling point). ⚠ Linux #44 is `sendto` |
 | 45 | getrandom | EXECUTE | `getrandom` (318) | `(buf,len,flags)` identical; number differs **v1.12.3:** a length ≤ 0 → 0 and the flags are ignored, as on the kernel (EMULATE for that case). |
 | 46 | time_unix | EXECUTE | `time` (201) | a1 forced NULL (seconds in rax); fail→`0` |
-| 47 | sock_connect | EMULATE ² | — | net band client (v1.1.0): conn_id slot table + `--net-allow` egress **v1.12.3:** port 1..65535, else −1. |
+| 47 | sock_connect | EMULATE ² | — | net band client (v1.1.0): conn_id slot table + `--net-allow` egress **v1.12.3:** port 1..65535, else −1. **v1.14.0 (agnos 1.57.18):** with `SC_TIMED` (bit 32 of the source port) a4 is the wait in ms: > 0 bounds it, < 0 is the ~8 s ceiling, 0 does not wait — the id comes back, and `epoll_wait#21` on `EP_TCP` \| id says how it ended. The source port itself is ignored |
 | 48 | sock_send | EMULATE ² | — | net band client (v1.1.0): pvm-staged `send` (`MSG_NOSIGNAL`). **v1.12.2:** the ~8 s window expiring with nothing sent answers 0 (the committed count, the kernel's D6 rule), not −1 |
 | 49 | sock_recv | EMULATE ² | — | net band client (v1.1.0): **inverted EOF** (0=WOULD_BLOCK, −1=EOF) |
 | 50 | sock_close | EMULATE ² | — | net band (v1.1.0): free the slot; a LISTEN slot reaps children (v1.2.0) |
@@ -103,16 +103,17 @@ time_unix#46 use `0`); the exit stop maps Linux `-errno` accordingly
 | 103 | statfs | EMULATE ⁹ ¹ | — | **v1.13.0:** `(path, pathlen, buf)` → 0 / −1. The path is read as `stat`'s is (1..4096 bytes, no interior NUL) and must resolve. 32 bytes = 4 × u64: bsize (Linux `f_frsize`, or `f_bsize` when 0), blocks, bfree, bavail — Linux `statfs` on the path, or `fstatfs` on it opened inside the root. ⚠ Linux #103 is `syslog` |
 | 104 | mountlist | EMULATE ⁹ | — | **v1.13.0:** `(buf, max)` → 1; `max` < 1 or > 13421772 → −1. One 80-byte record: backend 1 (ext2), prefixlen 1, `"/"` NUL-padded to 64. The host's mount table is never read. ⚠ Linux #104 is `getgid` |
 | 106 | sock_peer | EMULATE ² | — | **v1.13.0:** `conn_id` → `(peer_ip << 16) \| peer_port` (kernel-ip4 form, host-order port) for one of the caller's live connections (`getpeername`); a listener, a UDP socket, a free slot or a failed `getpeername` → −1. ⚠ Linux #106 is `setgid` |
-| 107 | spawn_limits | EMULATE ⁹ | — | **v1.13.0:** −1, the kernel's "not supported" answer, until mirshi enforces the caps (the process band, [roadmap](../development/roadmap.md) 1.13.2). ⚠ Linux #107 is `geteuid` |
+| 107 | spawn_limits | EMULATE ⁹ | — | **v1.13.0:** −1, the kernel's "not supported" answer, until mirshi enforces the caps (the process band, [roadmap](../development/roadmap.md) 1.14.1). ⚠ Linux #107 is `geteuid` |
 | 108 | sched_yield_to | EMULATE ⁹ | — | **v1.13.0:** 0 for self, a live direct child or the live direct parent (the kernel's `yt_auth_ok`); anything else → −1. ⚠ Linux #108 is `getegid` |
 | 109 | sock_send_dl | EMULATE ² ⁸ | — | **v1.12.1 (agnos 1.57.13):** `sock_send#48` with a caller ceiling. Conn checked first (−1 even for len ≤ 0), len ≤ 0 → 0; `timeout_us` 0 = exactly #48, < 0 = one non-blocking attempt, > 0 = wait ≤ min(ceiling, 8 s) for space; an expired wait → **0** (committed count), not −1. ⚠ Linux #109 is `setpgid` |
 | 110 | console_mode | EMULATE ⁸ | — | **v1.12.1 (agnos 1.57.13):** `(set, clear)` → the console's previous flags / −1. `CM_NOECHO` hides echo on the host tty and **dies with its holder**, `CM_FLUSH` = `tcflush(TCIFLUSH)`, `CM_NOSERIAL` per process (reported only). Unknown bits → −1 with nothing changed. ⚠ Linux #110 is `getppid` |
 | 111 | fd_kind | EMULATE ⁸ | — | **v1.12.1 (agnos 1.57.13):** fd → `FdKind` (1 CONSOLE … 10 DEVICE) / −1. Emulated event fds by slot; a real fd via `pidfd_getfd` + `fstat` + `TCGETS` in the supervisor; fd < 0, ≥ 32 or closed → −1. ⚠ Linux #111 is `getpgrp` |
 | 112 | chdir | EMULATE ¹⁰ | — | **v1.13.1 (agnos 1.57.18):** `(path, len)` → 0 / −1. The cleaned absolute path (a relative one joined to the cwd, lexically) must name a directory; a final symlink counts and its own path is stored. len < 1 or > 4095, an interior NUL, a missing path or a file → −1, the cwd unchanged. Under `--root`, resolved inside the root. ⚠ Linux #112 is `setsid` |
 | 113 | getcwd | EMULATE ¹⁰ | — | **v1.13.1 (agnos 1.57.18):** `(buf, cap)` → the cwd's length L / −1; writes L bytes + NUL, so cap < L + 1 → −1 with nothing written. ⚠ Linux #113 is `setreuid` |
+| 114 | power_source | EMULATE ⁵ | — | **v1.14.0 (agnos 1.57.18):** 0, the kernel's "cannot say" — the host is asked nothing about its power. The cyrius stdlib (6.7.22 on) probes it once per process and takes any answer ≥ 0 as agnos 1.57.18 or later. ⚠ Linux #114 is `setregid` |
 | 115 | fsync | EXECUTE ⁹ | `fsync` (74) | **v1.13.0:** fd < 0 or ≥ 32 → −1 without a call; otherwise Linux `fsync` on the child's fd, its errors → −1 (a pipe or a terminal is EINVAL there, as the kernel refuses what is not a file or a directory). ⚠ Linux #115 is `getgroups` |
 
-**#62 exec_redirect + #63 symlink are handled** (the exec-band re-sync, v1.10.x), as are `uptime_us#95` (v1.11.3), the agnos 1.57.13 band `sock_send_dl#109` / `console_mode#110` / `fd_kind#111` (v1.12.1 — footnote ⁸), the 1.13.0 re-sync band `#81` / `#99`–`#104` / `#106`–`#108` / `#115` (footnote ⁹), and the 1.13.1 working directory `chdir#112` / `getcwd#113` (footnote ¹⁰). Any other number > 63 (and the undefined 0–61 gaps) → **ENOSYS**.
+**#62 exec_redirect + #63 symlink are handled** (the exec-band re-sync, v1.10.x), as are `uptime_us#95` (v1.11.3), the agnos 1.57.13 band `sock_send_dl#109` / `console_mode#110` / `fd_kind#111` (v1.12.1 — footnote ⁸), the 1.13.0 re-sync band `#81` / `#99`–`#104` / `#106`–`#108` / `#115` (footnote ⁹), the 1.13.1 working directory `chdir#112` / `getcwd#113` (footnote ¹⁰), and `power_source#114` (v1.14.0, footnote ⁵). Any other number > 63 (and the undefined 0–61 gaps) → **ENOSYS**.
 
 ¹ **Under `--root`** ([ADR 0009](../adr/0009-rootfs-confinement-openat2-in-child.md), amended v1.12.3):
 `open#7` runs in the child as `openat2(ROOTFD, path, RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`. Since v1.12.3
@@ -176,22 +177,21 @@ epoll watches SOCKETS (supervisor-held host fds) + signalfds (a mask) + timerfds
 child fds — so epoll/timerfd MUST be supervisor-side. **timerfd** is a stored `CLOCK_MONOTONIC` deadline
 (`TIMERFD_BASE+slot`, no real Linux timerfd); `read#5` delivers the u64 expiration count (deliver-then-consume,
 seconds capped at `TIMERFD_SEC_CAP` + negative-reject). **epoll** is a per-child instance (`EPOLL_BASE+slot`,
-4 instances × an 8-watch list of raw ids); `epoll_wait#21` is a **heterogeneous bounded-yield** pass (the
-`pause#14` model, **never** a park — a readiness event has no `wait4` wake source): `ppoll` the socket host fds
-+ mask-test signalfds + clock-test timerfds, merge, write packed 12 B `{u32 EPOLLIN; u64 raw-id}` events (0 =
-nothing ready, valid non-blocking). The tag ladder (SIGFD bit29 > TIMERFD bit28 > EPOLL bit27 > PIPE bit26, all
-bit-30-clear) lets `read#5`/`close#6` tier by a `>= MIN_EMU_BASE` front gate. **pipe#25** runs real Linux
-`pipe2`(`O_CLOEXEC`) in the child — every agnos pipe use is intra-process (no fork; `spawn#3` passes no fds) —
-with a 2×i32→2×u64 exit-stop repack + an enter-stop output-buffer write-probe (fail-clean, no fd leak); the
-sole child-seccomp delta (`pipe2=293`). **Known limits**: **socket-watching is best-effort** — a program
-watches the bit-30-tagged socket fd and epoll resolves `id & 7` → conn slot; exact for sequential server flows,
-but the guest/mirshi socket-slot maps can diverge under connect-failure churn (a coordinated agnos-kernel +
-mirshi-shim fix lands later; guarded by a wait-time `SLOT_FREE` re-validation). A **real child fd** (stdin, a
-pipe end) is **not epoll-watchable** (not supervisor-observable). A **blocking** pipe read with no writer wedges
-the single-threaded supervisor (the write-before-read / self-pipe pattern avoids it; a watchable/non-blocking
-pipe is the reserved `PIPE_BASE` follow-up). `epoll_wait`'s ≤1 ms `ppoll` head-of-line-blocks other children
-(the `pause#14` class). The ABI-ambiguity defaults (epoll mask=EPOLLIN, op 2=whole-clear, timerfd flags
-relative) are baked pending a real consumer. See [ADR 0015](../adr/0015-io-mux-emulated-epoll-timerfd-executed-pipe.md).
+4 instances × a list of up to 128 watches); an untimed `epoll_wait#21` is a **heterogeneous bounded-yield** pass
+(the `pause#14` model, not a park): `ppoll` the socket host fds + mask-test signalfds + clock-test timerfds,
+merge, write packed 12 B `{u32 mask; u64 target}` events (0 = nothing ready, valid non-blocking). Since **v1.14.0** epoll has the form agnos 1.57.17 gave it
+([ADR 0021](../adr/0021-epoll-1-57-17-form-held-timed-wait.md)): op 3 with an interest, `EP_TCP | id`
+targets, `EPOLLOUT` / `EPOLLRDHUP` / `EPOLLERR` / `EPOLLHUP`, and a timed wait. That one is a park: the process
+stays stopped at the call while the supervisor serves the others, and the loop answers it when an event, a signal
+or its deadline comes. The tag ladder (SIGFD
+bit29 > TIMERFD bit28 > EPOLL bit27 > PIPE bit26, all bit-30-clear) lets `read#5`/`close#6` tier by a `>= MIN_EMU_BASE` front gate. **pipe#25** runs real Linux
+`pipe2`(`O_CLOEXEC`) in the child (a spawned child inherits its ends since v1.13.1, footnote ¹⁰) with a 2×i32→2×u64 exit-stop repack + an enter-stop output-buffer write-probe (fail-clean, no fd leak); the
+sole child-seccomp delta (`pipe2=293`). **Known limits**: a **real child fd** (stdin, a pipe end) is **not
+epoll-watchable** (not supervisor-observable; the reserved `PIPE_BASE` follow-up). A pipe read blocks its own
+process, not the others. An untimed `epoll_wait`'s ≤1 ms `ppoll` head-of-line-blocks other children
+(the `pause#14` class); a timed wait does not. A child's death posts no SIGCHLD, so it does not end its
+parent's timed wait (on the kernel it does). timerfd flags are taken as relative. `power_source#114` is here
+because the stdlib asks it before it makes a timed wait or a timed connect.
 
 ⁶ **Info getters + advisory locks (v1.8.0).** `getuid#15` / `uname#34` / `sysinfo#35` are **supervisor-EMULATE**
 (synthesized), `flock#59` is **EXECUTE-in-child**
@@ -261,7 +261,7 @@ supervisor or renumbered — never passed through. The handlers are in `src/band
   `+56` is 0 ("neither cpu ticks nor rss present"): mirshi tracks neither.
 - **`mountlist#104`** reports one ext2 root, and **`klug#36`** an empty log: the host's mount table and kernel
   log are never read.
-- **`spawn_limits#107`** answers −1 until the caps are enforced (1.13.2); the cyrius stdlib treats −1 as
+- **`spawn_limits#107`** answers −1 until the caps are enforced (1.14.1); the cyrius stdlib treats −1 as
   "this kernel cannot cap a child".
 - **`sched_yield#44` / `sched_yield_to#108`** do not yield the host CPU: the child is already stopped in ptrace.
   `#108`'s authority is the kernel's: self, a live direct child, or the live direct parent.
@@ -300,8 +300,8 @@ v1.8.0 — footnote ⁶) and **tty sizing** (`winsize#60`, v1.9.0 — footnote �
 feature-complete**: every *defined, non-kernel-only* agnos syscall is handled. The only remaining ENOSYS rows
 are the agnos-**kernel**-only ops (`mount#11`/`umount#24`/`reboot#13`/`write_boot_checkpoint#26` — permanent by
 design). `fbinfo#38` / `blit#39` and the hardware bands are an open 1.x decision; the agnos numbers past #63
-that mirshi does not handle yet (`#71–74`, `#96–98`, `#112–113`, …) are the [roadmap](../development/roadmap.md)'s
-1.13.x re-sync, whose cheap band landed in v1.13.0 (`#36`, `#44`, `#81`, `#99`–`#104`, `#106`–`#108`, `#115` —
+that mirshi does not handle yet (`#71–74`, `#96–98`, …) are the [roadmap](../development/roadmap.md)'s
+ABI re-sync, whose cheap band landed in v1.13.0 (`#36`, `#44`, `#81`, `#99`–`#104`, `#106`–`#108`, `#115` —
 footnote ⁹). The exec-band re-sync landed **#37 execwait + #43 spawn_path + #62 exec_redirect + #63 symlink**. What remains on the [roadmap](../development/roadmap.md) is
 the **v2.0.0 direction-2 "swallow"** (Linux binaries on the agnos kernel).
 
@@ -321,17 +321,16 @@ the **v2.0.0 direction-2 "swallow"** (Linux binaries on the agnos kernel).
   children for the quantum (the `sleep_ms#41` class); the signalfd is **non-blocking**, as on the kernel —
   a `read` with nothing pending returns 0 (the poll-with-`pause` idiom). Host-originated signals (a
   terminal Ctrl-C, a host `kill`) still bypass the agnos model ([roadmap](../development/roadmap.md)
-  1.15.x). `SIGKILL`/`SIGSTOP` unmaskability is not special-cased (agnos delivers via signalfd, not
+  1.16.x). `SIGKILL`/`SIGSTOP` unmaskability is not special-cased (agnos delivers via signalfd, not
   default actions). See [ADR 0014](../adr/0014-signal-band-supervisor-emulated-masks-signalfd.md).
-- **I/O-mux band (`epoll#19–21`/`timerfd#22–23`/`pipe#25`, ⁵)**: **socket-watching is best-effort** — epoll
-  resolves a watched socket by `id & 7` → conn slot, exact for sequential server flows but divergent under
-  connect-failure churn (a coordinated agnos+shim fix lands later; wait-time `SLOT_FREE`-revalidated). A
-  **real child fd** (stdin, a pipe end) is **not epoll-watchable** (not supervisor-observable). A **blocking**
-  pipe read with no writer wedges the single-threaded supervisor (write-before-read / self-pipe avoids it;
-  the watchable/non-blocking pipe is the reserved `PIPE_BASE` follow-up). `epoll_wait`'s ≤1 ms `ppoll`
-  head-of-line-blocks other children (the `pause#14` class); timerfd/signalfd reads are non-blocking. The
-  ABI-ambiguity defaults (epoll mask=EPOLLIN, op 2=whole-clear, timerfd flags relative) await a real consumer.
-  See [ADR 0015](../adr/0015-io-mux-emulated-epoll-timerfd-executed-pipe.md).
+- **I/O-mux band (`epoll#19–21`/`timerfd#22–23`/`pipe#25`, ⁵)**: a **real child fd** (stdin, a pipe end) is
+  **not epoll-watchable** (not supervisor-observable; the watchable pipe is the reserved `PIPE_BASE`
+  follow-up). An untimed `epoll_wait`'s ≤1 ms idle head-of-line-blocks other children (the `pause#14`
+  class). A Linux signal sent to a process in a timed wait from outside mirshi can take 250 ms to reach it.
+  timerfd/signalfd reads are non-blocking. A child's death posts no SIGCHLD to its parent. The
+  stdlib's `fd_wait_ready` does not take an emulated signalfd or timerfd: their ids are past the 32 fds it
+  accepts. See [ADR 0015](../adr/0015-io-mux-emulated-epoll-timerfd-executed-pipe.md) and
+  [ADR 0021](../adr/0021-epoll-1-57-17-form-held-timed-wait.md).
 - **Info getters (`uname#34`/`sysinfo#35`, ⁶)**: `uname` **value assumptions** — `release="mirshi"` marks the
   shim (the real kernel writes `_AGNOS_VERSION`), `nodename="agnos"` matches the kernel default (no
   `sethostname` yet); `sysinfo.procs` is mirshi's live agnos-process count vs the kernel's `proc_count`

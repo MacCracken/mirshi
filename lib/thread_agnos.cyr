@@ -7,15 +7,16 @@
 # cyrius threads run SERIALLY here, mirroring the v6.0.53 Windows serial
 # fallback (later superseded by real Win32 threads) and the macOS
 # single-threaded thread_local model: thread_create runs the body INLINE and
-# returns before join; mutexes are no-ops (no contention on one thread);
-# channels are a plain FIFO ring (no lock). Consumers that use threads only for
+# returns before join; the mutex never waits and its cell records the hold
+# (lib/sync.cyr's agnos arm, CHANGELOG [6.7.21]); channels are a plain FIFO
+# ring (no lock). Consumers that use threads only for
 # throughput — sigil's crypto batch workers each write to a distinct "bank"
 # (bank 0 = main thread) — get CORRECT results, just unparallelized.
 #
 # The public surface MUST match lib/thread.cyr's so consumers stay
 # target-agnostic: thread_create / thread_join / gettid / mutex_new /
 # mutex_lock / mutex_unlock / chan_new / chan_send / chan_recv / chan_close /
-# chan_try_recv.
+# chan_try_recv / chan_try_send / chan_free.
 #
 # >>> include "lib/fnptr.cyr"
 include "lib/fnptr.cyr"
@@ -25,6 +26,8 @@ include "lib/fnptr.cyr"
 # CLONE_SETTLS to give the child a fresh block), so this dependency mirrors the
 # real path. include-once dedupes if the consumer already pulled it.
 include "lib/thread_local.cyr"
+# The channel's one block (chan_new / chan_free). CHANGELOG [6.7.22]
+include "lib/freelist.cyr"
 
 # v6.5.44 — THREADS_CONCURRENT: does thread_create actually produce a SECOND thread?
 # 1 = the body runs concurrently with the caller; 0 = it runs INLINE at create (serial peer).
@@ -114,9 +117,10 @@ fn thread_is_done(t): i64 {
 # Current thread id — the (single) process id on agnos.
 fn gettid(): i64 { return sys_getpid(); }
 
-# Mutex (MUTEX_SIZE + mutex_new/lock/unlock) now comes from lib/sync.cyr, whose
-# agnos branch is this same single-threaded no-op lock (8-byte cell, null-checked;
-# lock/unlock no-ops — there is never a contender). Moved to the single owner in
+# Mutex (MUTEX_SIZE + mutex_new/lock/unlock/trylock/timedlock) now comes from
+# lib/sync.cyr, whose agnos branch is the single-threaded lock (8-byte cell,
+# null-checked; it never waits — there is never a contender — and the cell records
+# the hold, lock 1 / unlock 0, CHANGELOG [6.7.21]). Moved to the single owner in
 # v6.3.44 (issue 2026-07-03-duplicate-mutex-fns-thread-vs-sync-stdlib); thread.cyr
 # includes sync.cyr at its top before routing here. The channel below uses it
 # unchanged (single-threaded → no lock needed anyway).
@@ -124,12 +128,20 @@ fn gettid(): i64 { return sys_getpid(); }
 # Channel — a plain FIFO ring (single-threaded → no lock needed). Same 56-byte
 # layout as thread.cyr / thread_win.cyr ({buf@0, cap@8, head@16, tail@24,
 # count@32, _@40, closed@48}); recv is non-blocking (0 when empty).
+const _CHAN_HDR = 64;                     # the 56-byte header, 16-aligned: the ring starts here
+const _CHAN_CAP_MAX = 0xFFFFFFFFFFFFFF;   # past it the block's size would wrap
+
+# Create a channel with capacity `cap`: one lib/freelist.cyr block, the header and the ring, which
+# chan_free gives back and alloc_reset() does not touch. 0 when it is refused (CHANGELOG [6.6.10]), or
+# for a negative `cap`. ALLOC_MAX still bounds it. CHANGELOG [6.7.22]
 fn chan_new(cap): i64 {
     alloc_init();
-    var ch = alloc(56);
+    if (cap < 0 || cap > _CHAN_CAP_MAX) { return 0; }
+    var n = _CHAN_HDR + cap * 8;
+    if (n > ALLOC_MAX) { return 0; }
+    var ch = fl_alloc(n);
     if (ch == 0) { return 0; }
-    var buf = alloc(cap * 8);
-    if (buf == 0) { return 0; }                                      # CHANGELOG [6.6.10]
+    var buf = ch + _CHAN_HDR;
     store64(ch, buf);          # buf
     store64(ch + 8, cap);      # cap
     store64(ch + 16, 0);       # head
@@ -191,3 +203,9 @@ fn chan_try_recv(ch): i64 {
 fn chan_recv(ch): i64 { return chan_try_recv(ch); }
 # Mark the channel closed.
 fn chan_close(ch): i64 { store64(ch + 48, 1); return 0; }
+# Release a channel: its header and ring are one freelist block. Returns 0, and 0 for a null channel
+# (a5). What is still queued is dropped, not freed; `ch` is gone after it. CHANGELOG [6.7.22]
+fn chan_free(ch): i64 {
+    if (ch != 0) { fl_free(ch); }
+    return 0;
+}

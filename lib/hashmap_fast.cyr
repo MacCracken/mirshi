@@ -27,23 +27,6 @@ include "lib/alloc.cyr"
 include "lib/string.cyr"
 include "lib/vec.cyr"
 
-# FNV-1a hash for null-terminated string (same as hashmap.cyr)
-# v6.5.39: seeded + finalized, like its twin. ⚠ This was a VERBATIM second copy of the
-# unseeded hash and the flooding filing did not mention it at all — measured, it floods too
-# (N=4096: 22.4 ms colliding vs 1.16 ms distinct). Both copies now draw from lib/hashseed.cyr
-# rather than each carrying their own constant, so they cannot drift apart again.
-fn _fhm_hash(s): i64 {
-    if (s == 0) { return 0; }
-    var h = 0xCBF29CE484222325 ^ _hm_seed_get();
-    var hi = 0;
-    while (load8(s + hi) != 0) {
-        h = h ^ load8(s + hi);
-        h = h * 0x100000001B3;
-        hi = hi + 1;
-    }
-    return _hm_mix(h);
-}
-
 var _FHM_EMPTY = 0;
 var _FHM_TOMB = 255;
 
@@ -145,7 +128,7 @@ fn fhm_get(m, key): i64 {
     var keys = load64(m + 8);
     var vals = load64(m + 16);
     var cap = load64(m + 24);
-    var h = _fhm_hash(key);
+    var h = hash_str(key);
     var h2 = _fhm_h2(h);
     var idx = (h & (cap - 1)) & (0 - 16);
     var probes = 0;
@@ -174,7 +157,7 @@ fn fhm_get_or(m, key, default_val): i64 {
     var keys = load64(m + 8);
     var vals = load64(m + 16);
     var cap = load64(m + 24);
-    var h = _fhm_hash(key);
+    var h = hash_str(key);
     var h2 = _fhm_h2(h);
     var idx = (h & (cap - 1)) & (0 - 16);
     var probes = 0;
@@ -253,7 +236,7 @@ fn _fhm_slot(m, key): i64 {
     var meta = load64(m);
     var keys = load64(m + 8);
     var cap = load64(m + 24);
-    var h = _fhm_hash(key);
+    var h = hash_str(key);
     var h2 = _fhm_h2(h);
     var idx = (h & (cap - 1)) & (0 - 16);
     var probes = 0;
@@ -277,7 +260,7 @@ fn _fhm_insert(m, key, val): i64 {
     var keys = load64(m + 8);
     var vals = load64(m + 16);
     var cap = load64(m + 24);
-    var h = _fhm_hash(key);
+    var h = hash_str(key);
     var h2 = _fhm_h2(h);
     var idx = (h & (cap - 1)) & (0 - 16);
     var tomb = 0 - 1;   # first tombstone on the probe path
@@ -372,7 +355,7 @@ fn _fhm_rebuild_in_place(m): i64 {
             var j = g + p;
             var b = load8(meta + j);
             if (b != _FHM_EMPTY) {
-                var t = (_fhm_hash(load64(keys + j * 8)) & cmask) & (0 - 16);
+                var t = (hash_str(load64(keys + j * 8)) & cmask) & (0 - 16);
                 while (t != g) {
                     var e = _fhm_empty16(meta, t);
                     if (e != 0) {
@@ -440,7 +423,7 @@ fn fhm_has(m, key): i64 {
     var meta = load64(m);
     var keys = load64(m + 8);
     var cap = load64(m + 24);
-    var h = _fhm_hash(key);
+    var h = hash_str(key);
     var h2 = _fhm_h2(h);
     var idx = (h & (cap - 1)) & (0 - 16);
     var probes = 0;
@@ -464,7 +447,7 @@ fn fhm_delete(m, key): i64 {
     var meta = load64(m);
     var keys = load64(m + 8);
     var cap = load64(m + 24);
-    var h = _fhm_hash(key);
+    var h = hash_str(key);
     var h2 = _fhm_h2(h);
     var idx = (h & (cap - 1)) & (0 - 16);
     var probes = 0;

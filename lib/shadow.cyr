@@ -24,7 +24,7 @@
 # Return values:
 #     1  — found
 #     0  — not found
-#    -1  — /etc/shadow not readable (usually EACCES — need root)
+#    -1  — /etc/shadow not readable (usually EACCES — need root; always on Windows, 6.7.20)
 #    -2  — strbuf too small
 #
 # v5.5.27 — first of the PAM arc: (1) this reader, (2) lib/pam.cyr
@@ -50,14 +50,23 @@ fn shadow_invalidate_cache(): i64 {
     return 0;
 }
 
+# The buffered /etc/shadow, or 0 when it cannot be read.
+# ⛔ CYRIUS-2026-0056: never on Windows, where "/etc/shadow" is DRIVE-RELATIVE (C:\etc\shadow) and any
+# local user may create C:\etc — a planted hash would be what this program verified against. A PE
+# build has no database: shadow_getspnam answers -1, as an unreadable /etc/shadow does on Linux
+# (lib/pwd.cyr's `_pwd_load`). CHANGELOG [6.7.20]
 fn _shadow_load(): i64 {
     if (_shadow_buf_len > 0) { return _shadow_buf; }
+    #ifdef CYRIUS_TARGET_WIN
+    return 0;
+    #else
     if (_shadow_buf == 0) { _shadow_buf = alloc(SHADOW_BUF_MAX); }
     if (_shadow_buf == 0) { return 0; }
     var n = file_read_all("/etc/shadow", _shadow_buf, SHADOW_BUF_MAX);
     if (n <= 0) { return 0; }
     _shadow_buf_len = n;
     return _shadow_buf;
+    #endif
 }
 
 fn _shadow_atoi_span(p, end): i64 {

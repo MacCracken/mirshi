@@ -30,25 +30,21 @@
 # UTF-16LE command-line / environment construction
 # ================================================================
 
-# Append NUL-terminated cstr `src` to UTF-16LE buffer `wbuf` at byte offset
-# `woff` (ASCII zero-extend — each byte becomes a 2-byte little-endian wide
-# char; adequate for tool paths and flags). Returns the new byte offset.
+# Append NUL-terminated UTF-8 cstr `src` to a UTF-16LE command line or environment block `wbuf` at
+# byte offset `woff`: each well-formed UTF-8 sequence as its character, any other byte zero-extended
+# (`_win_put_char`, lib/syscalls_windows.cyr). A character never takes more units than bytes, so a
+# buffer sized from `strlen` holds it. Returns the new byte offset. 6.7.19: every byte was
+# zero-extended ("adequate for tool paths and flags"), so a non-ASCII path in a `cmd /s /c` line
+# named another file. The environment block (`_win_wenvblock_vec`) writes each entry through it
+# since 6.7.19's a13, so a cyrius child's getenv reads back the UTF-8 the parent set.
+# CHANGELOG [6.7.19]
 fn _w_append_cstr(wbuf, woff, src): i64 {
     var i = 0;
     while (load8(src + i) != 0) {
-        store8(wbuf + woff, load8(src + i));
-        store8(wbuf + woff + 1, 0);
-        woff = woff + 2;
-        i = i + 1;
+        woff = _win_put_char(wbuf, woff, src + i);
+        i = i + _win_u8_step(src + i);
     }
     return woff;
-}
-
-# Append a single space (U+0020) at woff. Returns the new offset.
-fn _w_append_space(wbuf, woff): i64 {
-    store8(wbuf + woff, 32);
-    store8(wbuf + woff + 1, 0);
-    return woff + 2;
 }
 
 # Write the two-byte wide NUL terminator at woff. Returns the new offset.
@@ -64,7 +60,7 @@ fn _w_terminate(wbuf, woff): i64 {
 # `_w_append_cstr` above does NOT bound-check — it stores until the source cstr's NUL —
 # so a FIXED buffer here is a heap overwrite waiting for a long enough path, and a
 # SILENT one. `_win_cmdline` (cbt/build.cyr) was changed from exactly this shape at
-# 6.6.5 for that reason, and `_win_wcmdline3` / `_win_wcmdline_vec` above have always
+# 6.6.5 for that reason, and `_win_wcmdline3` / `_win_wcmdline_vec` below have always
 # sized from their arguments; the two `cmd /s /c` builders in this file and the two in
 # cbt/build.cyr were the last fixed ones. `nchars` is the caller's own content; the
 # margin covers the literal `cmd /s /c ""`/`" < "`/`" > "` scaffolding.
@@ -171,55 +167,48 @@ fn _w_cmd_operand_bad(s): i64 {
     return 0;
 }
 
-# Build a writable UTF-16LE command line "cmd [arg1 [arg2]]" on the heap.
-# (CreateProcessW may modify lpCommandLine in place, so it must be writable
-# heap, never a read-only literal.) Returns the buffer pointer, 0 when the heap is exhausted
-# (6.6.10 — the three builders here stored through address 0 before; a 0 command line makes
-# CreateProcessW fail, so every verb reports a failed spawn).
+# The writable UTF-16LE command line for argv `cmd [arg1 [arg2]]` (an argument that is 0 is
+# absent, as in the POSIX `_exec3`): each one ONE argument to the child, quoted by
+# `_win_argv_wline`'s rules (lib/syscalls_windows.cyr; 6.7.19's a12 — they were space-joined
+# unquoted). CreateProcessW may modify lpCommandLine in place, so it is writable heap. 0 after a
+# named refusal, the heap's included (6.6.10): every verb checks for it and reports a
+# failed spawn without calling CreateProcessW, which faults on a NULL line (measured under wine:
+# a page fault in kernelbase, NULL program name and NULL line). CHANGELOG [6.7.19]
 fn _win_wcmdline3(cmd, arg1, arg2): i64 {
-    var total = strlen(cmd) + 1;
-    if (arg1 != 0) { total = total + strlen(arg1) + 1; }
-    if (arg2 != 0) { total = total + strlen(arg2) + 1; }
-    var wbuf = alloc((total + 1) * 2);
-    if (wbuf == 0) { return 0; }
-    var o = _w_append_cstr(wbuf, 0, cmd);
-    if (arg1 != 0) { o = _w_append_space(wbuf, o); o = _w_append_cstr(wbuf, o, arg1); }
-    if (arg2 != 0) { o = _w_append_space(wbuf, o); o = _w_append_cstr(wbuf, o, arg2); }
-    _w_terminate(wbuf, o);
-    return wbuf;
+    var av[24];
+    store64(&av, cmd);
+    var n = 1;
+    if (arg1 != 0) { store64(&av + n * 8, arg1); n = n + 1; }
+    if (arg2 != 0) { store64(&av + n * 8, arg2); n = n + 1; }
+    return _win_argv_wline(&av, n);
 }
 
-# Build a UTF-16LE command line from a vec of argv elements. `is_str` = 1 →
-# elements are Str fat-pointers (extract str_data); 0 → raw cstr. Elements
-# are space-joined. Returns the heap buffer pointer.
+# The writable UTF-16LE command line for a vec of argv elements: `is_str` = 1 → Str fat
+# pointers (str_data extracted), 0 → cstrs. Each element is ONE argument to the child
+# (`_win_argv_wline`; 6.7.19's a12 — they were space-joined unquoted, so "a b" arrived as two
+# arguments and "" as none). 0 after a named refusal, the heap's included (`_win_line_oom`).
+# CHANGELOG [6.7.19]
 fn _win_wcmdline_vec(args, is_str): i64 {
     var argc = vec_len(args);
-    var total = 0;
+    var av = alloc(argc * 8 + 8);
+    if (av == 0) { return _win_line_oom(); }
     var i = 0;
     while (i < argc) {
         var e = vec_get(args, i);
         if (is_str == 1) { e = str_data(e); }
-        total = total + strlen(e) + 1;
+        store64(av + i * 8, e);
         i = i + 1;
     }
-    var wbuf = alloc((total + 1) * 2);
-    if (wbuf == 0) { return 0; }
-    var o = 0;
-    var j = 0;
-    while (j < argc) {
-        var e = vec_get(args, j);
-        if (is_str == 1) { e = str_data(e); }
-        if (j > 0) { o = _w_append_space(wbuf, o); }
-        o = _w_append_cstr(wbuf, o, e);
-        j = j + 1;
-    }
-    _w_terminate(wbuf, o);
-    return wbuf;
+    return _win_argv_wline(av, argc);
 }
 
 # Build a UTF-16LE environment block from a vec of "KEY=VALUE" elements.
 # Format: each entry NUL-terminated, the whole block double-NUL-terminated.
 # Pass with CREATE_UNICODE_ENVIRONMENT (0x400). Returns the block pointer.
+# Each entry is written as its characters (`_w_append_cstr`), so a cyrius child's getenv reads the
+# UTF-8 the parent set (6.7.19's a13; each byte was zero-extended, `é` arriving as `Ã©`, and a byte
+# the ANSI code page has no character for lost). Sized by bytes: a character never takes more units.
+# CHANGELOG [6.7.19]
 fn _win_wenvblock_vec(env, is_str): i64 {
     var envc = vec_len(env);
     var total = 1;
@@ -333,16 +322,24 @@ fn _win_create_process(wcmdline, hStdOut, wenv, pi): i64 {
 # `_win_create_process` with the job's KILL_ON_JOB_CLOSE chosen by `kill_on_close` (0 for a
 # child meant to outlive this process — `spawn`).
 fn _win_create_process_job(wcmdline, hStdOut, wenv, pi, kill_on_close): i64 {
+    return _win_create_process_std(wcmdline, 0, hStdOut, hStdOut, wenv, pi, kill_on_close);
+}
+
+# The CreateProcessW call under both, with a handle for each of the child's std streams (0, 0, 0:
+# it inherits this process's; a 0 beside a non-0 one is a stream the child has closed). exec_feed
+# gives it all three. CHANGELOG [6.7.22]
+fn _win_create_process_std(wcmdline, hIn, hOut, hErr, wenv, pi, kill_on_close): i64 {
     # STARTUPINFOW (104 bytes), zeroed. Offsets: cb=0x00, dwFlags=0x3C,
     # hStdInput=0x50, hStdOutput=0x58, hStdError=0x60.
     var si[104];
     var z = 0;
     while (z < 104) { store8(&si + z, 0); z = z + 1; }
     store64(&si, 104);                          # cb = sizeof(STARTUPINFOW)
-    if (hStdOut != 0) {
+    if ((hIn | hOut | hErr) != 0) {
         store64(&si + 60, 256);                 # dwFlags = STARTF_USESTDHANDLES
-        store64(&si + 88, hStdOut);             # hStdOutput
-        store64(&si + 96, hStdOut);             # hStdError
+        store64(&si + 80, hIn);                 # hStdInput
+        store64(&si + 88, hOut);                # hStdOutput
+        store64(&si + 96, hErr);                # hStdError
     }
     # PROCESS_INFORMATION (24 bytes), zeroed.
     var pz = 0;
@@ -415,12 +412,21 @@ fn proc_deadline_kills(): i64 { return _proc_deadline_kills; }
 var PROC_ETIMEDOUT = 110;
 var PROC_ECHILD = 10;
 
+# A deadline in ms as WaitForSingleObject's DWORD, at most 0xFFFFFFFE (~49.7 days): the call
+# passes only the low 32 bits, so a deadline of 2^32 + 500 ms waited 500 ms and
+# `cyrius.exe test --timeout 4294968` killed a 3 s test after 0.7 s. INFINITE (0xFFFFFFFF) stays
+# the callers' own spelling, never a wrapped value; 0 and below pass unchanged. CHANGELOG [6.7.20]
+fn _win_ms_dword(ms): i64 {
+    if (ms > 4294967294) { return 4294967294; }
+    return ms;
+}
+
 # Wait for process handle `h` (bounded by the deadline in force) and return its exit code;
 # -2 when the deadline ended it, -1 when the wait or GetExitCodeProcess failed (the code is
 # then UNKNOWN — never a guessed 0). Does not close `h`.
 fn _win_wait_handle(h): i64 {
     var ms = 4294967295;                          # INFINITE
-    if (_PROC_DEADLINE_MS > 0) { ms = _PROC_DEADLINE_MS; }
+    if (_PROC_DEADLINE_MS > 0) { ms = _win_ms_dword(_PROC_DEADLINE_MS); }
     var wr = syscall(61441, h, ms) & 4294967295;  # WaitForSingleObject
     var killed = 0;
     if (wr == 258) {                              # WAIT_TIMEOUT
@@ -542,7 +548,7 @@ fn _win_wait_timeout(pi, ms, killed_out): i64 {
     var hProcess = load64(pi + 0);
     var hThread = load64(pi + 8);
     store64(killed_out, 0);
-    var wr = syscall(61441, hProcess, ms) & 4294967295;   # WaitForSingleObject(hProcess, ms)
+    var wr = syscall(61441, hProcess, _win_ms_dword(ms)) & 4294967295;   # WaitForSingleObject(hProcess, ms)
     if (wr == 258) {                              # WAIT_TIMEOUT (0x102) → enforce deadline
         _win_end_tree(hProcess, 137);             # 6.6.10: its job (the tree), exit code 137
         wr = syscall(61441, hProcess, 4294967295) & 4294967295;   # INFINITE — reap
@@ -572,7 +578,7 @@ fn _win_wait_tree(pi, ms, killed_out): i64 {
     var hProcess = load64(pi + 0);
     store64(killed_out, 0);
     var tmo = 4294967295;                         # INFINITE
-    if (ms > 0) { tmo = ms; }
+    if (ms > 0) { tmo = _win_ms_dword(ms); }
     var wr = syscall(61441, hProcess, tmo) & 4294967295;
     if (wr == 258) {
         _win_end_tree(hProcess, 137);
@@ -622,33 +628,42 @@ fn _win_compile_spawn(cc, source, output): i64 {
     return _win_wait_close(&pi);
 }
 
-# Create an anonymous inheritable pipe, mark the read end non-inheritable,
-# and return the read handle (write handle returned via *wr_out). Returns
-# the read handle, or 0 on failure.
-fn _win_make_pipe(wr_out): i64 {
-    var pipeh[16];
-    store64(&pipeh, 0);
-    store64(&pipeh + 8, 0);
+# Create an anonymous pipe into `p` (p+0 the read end, p+8 the write end), inheritable but for the
+# end at p+`ours` (0 or 8), which this process keeps. 1, or 0 on failure.
+fn _win_pipe_pair(p, ours): i64 {
+    store64(p, 0);
+    store64(p + 8, 0);
     # SECURITY_ATTRIBUTES { nLength=24, lpSecurityDescriptor=0, bInheritHandle=1 }
     var sa[24];
     store64(&sa, 24);
     store64(&sa + 8, 0);
     store64(&sa + 16, 1);
-    var pr = syscall(61444, &pipeh, &pipeh + 8, &sa, 0);   # CreatePipe
+    var pr = syscall(61444, p, p + 8, &sa, 0);   # CreatePipe
     if ((pr & 0xFFFFFFFF) == 0) { return 0; }    # BOOL: only eax is defined (6.6.20)
-    var hRead = load64(&pipeh);
-    var hWrite = load64(&pipeh + 8);
-    syscall(61443, hRead, 1, 0);                  # SetHandleInformation(hRead, INHERIT, 0)
-    store64(wr_out, hWrite);
-    return hRead;
+    syscall(61443, load64(p + ours), 1, 0);       # SetHandleInformation(ours, INHERIT, 0)
+    return 1;
 }
 
-# Drain a pipe read handle into buf (up to buflen). Returns bytes read.
+# Create an anonymous inheritable pipe, mark the read end non-inheritable,
+# and return the read handle (write handle returned via *wr_out). Returns
+# the read handle, or 0 on failure.
+fn _win_make_pipe(wr_out): i64 {
+    var p[16];
+    if (_win_pipe_pair(&p, 0) == 0) { return 0; }
+    store64(wr_out, load64(&p + 8));
+    return load64(&p);
+}
+
+# Drain a pipe read handle into buf (up to buflen). Returns bytes read. Each ReadFile asks for at
+# most 1 GiB, as lib/io.cyr's _io_rw_chunk (this peer does not include io.cyr): its count is a
+# DWORD, so a `buflen` of 2^32 asked for 0 bytes and the capture ended empty. CHANGELOG [6.7.19]
 fn _win_drain(hRead, buf, buflen): i64 {
     var total = 0;
     var rgo = 1;
     while (rgo == 1) {
-        var n = sys_read(hRead, buf + total, buflen - total);
+        var want = buflen - total;
+        if (want > 1073741824) { want = 1073741824; }
+        var n = sys_read(hRead, buf + total, want);
         if (n <= 0) { rgo = 0; }
         else {
             total = total + n;
@@ -665,6 +680,7 @@ fn _win_drain(hRead, buf, buflen): i64 {
 # Run a command and wait for it. Returns Result(exit_code).
 fn run(cmd, arg1, arg2): Result {
     var wcmd = _win_wcmdline3(cmd, arg1, arg2);
+    if (wcmd == 0) { return Err(1); }             # refused, or out of memory: nothing ran
     var pi[24];
     var ok = _win_create_process(wcmd, 0, 0, &pi);
     if (ok == 0) { return Err(1); }
@@ -676,10 +692,11 @@ fn run(cmd, arg1, arg2): Result {
 
 # Run a command and capture stdout (+stderr) into buf. Returns Result(bytes).
 fn run_capture(cmd, arg1, arg2, buf, buflen): Result {
+    var wcmd = _win_wcmdline3(cmd, arg1, arg2);
+    if (wcmd == 0) { return Err(1); }             # refused, or out of memory: nothing ran
     var hWrite = 0;
     var hRead = _win_make_pipe(&hWrite);
     if (hRead == 0) { return Err(1); }
-    var wcmd = _win_wcmdline3(cmd, arg1, arg2);
     var pi[24];
     var ok = _win_create_process(wcmd, hWrite, 0, &pi);
     if (ok == 0) { syscall(3, hRead); syscall(3, hWrite); return Err(1); }
@@ -697,6 +714,7 @@ fn run_capture(cmd, arg1, arg2, buf, buflen): Result {
 # The handle is the "pid" token — pass it to wait_pid().
 fn spawn(cmd, arg1, arg2): Result {
     var wcmd = _win_wcmdline3(cmd, arg1, arg2);
+    if (wcmd == 0) { return Err(1); }             # refused, or out of memory: nothing ran
     var pi[24];
     var ok = _win_create_process_job(wcmd, 0, 0, &pi, 0);   # outlives us: no KILL_ON_JOB_CLOSE
     if (ok == 0) { return Err(1); }
@@ -730,6 +748,7 @@ fn getppid(): i64 { return 0; }
 fn exec_vec(args): i64 {
     if (vec_len(args) < 1) { return 0 - 1; }
     var wcmd = _win_wcmdline_vec(args, 0);
+    if (wcmd == 0) { return 0 - 1; }              # refused, or out of memory: nothing ran
     var pi[24];
     var ok = _win_create_process(wcmd, 0, 0, &pi);
     if (ok == 0) { return 0 - 1; }
@@ -746,10 +765,11 @@ fn exec_capture_status(args, buf, buflen, status_out): i64 {
     store64(status_out, 0 - 1);
     store64(status_out + 8, 0);
     if (vec_len(args) < 1) { return 0 - 1; }
+    var wcmd = _win_wcmdline_vec(args, 0);
+    if (wcmd == 0) { return 0 - 1; }              # refused, or out of memory: nothing ran
     var hWrite = 0;
     var hRead = _win_make_pipe(&hWrite);
     if (hRead == 0) { return 0 - 1; }
-    var wcmd = _win_wcmdline_vec(args, 0);
     var pi[24];
     var ok = _win_create_process(wcmd, hWrite, 0, &pi);
     if (ok == 0) { syscall(3, hRead); syscall(3, hWrite); return 0 - 1; }
@@ -777,7 +797,7 @@ fn exec_env(args, env): i64 {
     if (vec_len(args) < 1) { return 0 - 1; }
     var wcmd = _win_wcmdline_vec(args, 0);
     var wenv = _win_wenvblock_vec(env, 0);
-    if (wcmd == 0 || wenv == 0) { return 0 - 1; }   # out of memory (0 would mean "inherit the env")
+    if (wcmd == 0 || wenv == 0) { return 0 - 1; }   # refused / out of memory (a 0 env would mean "inherit")
     var pi[24];
     var ok = _win_create_process(wcmd, 0, wenv, &pi);
     if (ok == 0) { return 0 - 1; }
@@ -792,6 +812,7 @@ fn exec_env(args, env): i64 {
 fn exec_vec_str(args): i64 {
     if (vec_len(args) < 1) { return 0 - 1; }
     var wcmd = _win_wcmdline_vec(args, 1);
+    if (wcmd == 0) { return 0 - 1; }              # refused, or out of memory: nothing ran
     var pi[24];
     var ok = _win_create_process(wcmd, 0, 0, &pi);
     if (ok == 0) { return 0 - 1; }
@@ -801,10 +822,11 @@ fn exec_vec_str(args): i64 {
 # Run command with Str args vec and capture stdout. Returns bytes read.
 fn exec_capture_str(args, buf, buflen): i64 {
     if (vec_len(args) < 1) { return 0 - 1; }
+    var wcmd = _win_wcmdline_vec(args, 1);
+    if (wcmd == 0) { return 0 - 1; }              # refused, or out of memory: nothing ran
     var hWrite = 0;
     var hRead = _win_make_pipe(&hWrite);
     if (hRead == 0) { return 0 - 1; }
-    var wcmd = _win_wcmdline_vec(args, 1);
     var pi[24];
     var ok = _win_create_process(wcmd, hWrite, 0, &pi);
     if (ok == 0) { syscall(3, hRead); syscall(3, hWrite); return 0 - 1; }
@@ -823,7 +845,7 @@ fn exec_env_str(args, env): i64 {
     if (vec_len(args) < 1) { return 0 - 1; }
     var wcmd = _win_wcmdline_vec(args, 1);
     var wenv = _win_wenvblock_vec(env, 1);
-    if (wcmd == 0 || wenv == 0) { return 0 - 1; }   # out of memory (0 would mean "inherit the env")
+    if (wcmd == 0 || wenv == 0) { return 0 - 1; }   # refused / out of memory (a 0 env would mean "inherit")
     var pi[24];
     var ok = _win_create_process(wcmd, 0, wenv, &pi);
     if (ok == 0) { return 0 - 1; }
@@ -860,4 +882,207 @@ fn exec_cmd(cmdline): i64 {
     var pi[24];
     if (_win_create_process(wbuf, 0, 0, &pi) == 0) { return 0 - 1; }
     return _win_wait_close(&pi);
+}
+
+# ── exec_feed: bytes into a child's stdin while its stderr is read (6.7.22) ───────────────────
+# lib/process.cyr's POSIX peer says what the verb is for. Windows has no poll(2) and no non-blocking
+# anonymous pipe, so each pipe gets a THREAD that blocks on it and this one waits for the process:
+# nothing can deadlock, and a write to a reader that has gone is an error, not a signal. What ends
+# the call is the child's exit, and a process it left behind may still hold both pipes — so a
+# thread blocked on one is let go of with CancelSynchronousIo (`_win_feed_join`), and what the child
+# wrote last is then read without blocking (PeekNamedPipe). Neither call has a PE reroute: both are
+# resolved and called with callptr, as `_win_sysdir` does. CHANGELOG [6.7.22]
+var _win_cancel_p = 0;
+var _win_peek_p = 0;
+
+# Resolve the two calls. 1, or 0 when either is missing — exec_feed then starts nothing.
+fn _win_feed_calls(): i64 {
+    if (_win_cancel_p != 0 && _win_peek_p != 0) { return 1; }
+    var k32 = syscall(0xF013, "kernel32.dll");                  # GetModuleHandleA
+    if (k32 == 0) { return 0; }
+    _win_cancel_p = syscall(0xF014, k32, "CancelSynchronousIo");   # GetProcAddress
+    _win_peek_p = syscall(0xF014, k32, "PeekNamedPipe");
+    if (_win_cancel_p == 0 || _win_peek_p == 0) { return 0; }
+    return 1;
+}
+
+# One pipe's thread and what it has done, i64 slots: +0 our end of the pipe, +8 the buffer, +16 its
+# size, +24 bytes written from it / kept in it, +32 1 once told to stop, +40 the thread (0: none).
+const _WIN_FEED_STATE = 48;
+
+# The stdin thread: write the buffer out, then close the pipe — the child's end of file. 4 KiB a
+# write, so `+24` follows what the child takes (a write returns once its bytes fit in the pipe).
+# Allocates nothing (the heap is not its to share).
+fn _win_feed_writer(a): i64 {
+    while (load64(a + 24) < load64(a + 16) && load64(a + 32) == 0) {
+        var off = load64(a + 24);
+        var c = load64(a + 16) - off;
+        if (c > 4096) { c = 4096; }
+        var w = sys_write(load64(a), load64(a + 8) + off, c);
+        if (w <= 0) { break; }                                 # the reader has gone, or a cancel
+        store64(a + 24, off + w);
+    }
+    syscall(3, load64(a));                                      # CloseHandle
+    return 0;
+}
+
+# The stderr thread: keep what fits, read and drop the rest, until the last writer closes.
+fn _win_feed_reader(a): i64 {
+    var drop[4096];
+    while (load64(a + 32) == 0) {
+        var kept = load64(a + 24);
+        var room = load64(a + 16) - kept;
+        var to = &drop;
+        var want = 4096;
+        if (room > 0) {
+            to = load64(a + 8) + kept;
+            if (room < want) { want = room; }
+        }
+        var r = sys_read(load64(a), to, want);
+        if (r <= 0) { break; }
+        if (room > 0) { store64(a + 24, kept + r); }
+    }
+    return 0;
+}
+
+# Start `body` on the state `a` over pipe end `h`. 1, or 0 when no thread could be made.
+fn _win_feed_start(a, body, h, buf, n): i64 {
+    store64(a, h);
+    store64(a + 8, buf);
+    store64(a + 16, n);
+    store64(a + 24, 0);
+    store64(a + 32, 0);
+    var ta[48];
+    store64(&ta, 0);                                            # lpThreadAttributes
+    store64(&ta + 8, 0);                                        # dwStackSize (default)
+    store64(&ta + 16, body);                                    # lpStartAddress
+    store64(&ta + 24, a);                                       # lpParameter
+    store64(&ta + 32, 0);                                       # dwCreationFlags
+    store64(&ta + 40, 0);                                       # lpThreadId
+    store64(a + 40, syscall(61447, &ta));                      # CreateThread
+    if (load64(a + 40) <= 0) { store64(a + 40, 0); return 0; }
+    return 1;
+}
+
+# Stop the thread of `a` and wait for it. A cancel reaches only a call already blocked, and the
+# thread may be just short of one, so it is asked again until the thread has gone.
+fn _win_feed_join(a): i64 {
+    var t = load64(a + 40);
+    if (t == 0) { return 0; }
+    store64(a + 32, 1);
+    while ((syscall(61441, t, 0) & 4294967295) == 258) {        # WAIT_TIMEOUT: still running
+        callptr(_win_cancel_p, t);
+        if ((syscall(61441, t, 1) & 4294967295) != 258) { break; }
+    }
+    syscall(3, t);
+    store64(a + 40, 0);
+    return 0;
+}
+
+# What the child wrote last, once its thread has been stopped: the bytes waiting in the pipe while
+# there is room for them, never a wait for more.
+fn _win_feed_rest(a): i64 {
+    var go = 1;
+    while (go == 1 && load64(a + 24) < load64(a + 16)) {
+        var avail = 0;                                          # DWORD lpTotalBytesAvail
+        if ((callptr(_win_peek_p, load64(a), 0, 0, 0, &avail, 0) & 0xFFFFFFFF) == 0) { return 0; }
+        avail = avail & 0xFFFFFFFF;
+        var room = load64(a + 16) - load64(a + 24);
+        if (avail > room) { avail = room; }
+        var r = 0;
+        if (avail > 0) { r = sys_read(load64(a), load64(a + 8) + load64(a + 24), avail); }
+        if (r <= 0) { go = 0; }
+        else { store64(a + 24, load64(a + 24) + r); }
+    }
+    return 0;
+}
+
+# Wait for process `h` while its two threads run: its exit code, -2 when nothing moved for the
+# deadline in force (its tree is then ended), -1 when the code is not known. With no deadline it
+# is one wait; with one, slices of at most 20 ms, each asking what the threads have moved.
+fn _win_feed_wait(h, inp, err): i64 {
+    var ms = _PROC_DEADLINE_MS;
+    var quiet = 0;
+    var seen = 0;
+    while (ms > 0) {
+        var slice = ms - quiet;
+        if (slice > 20) { slice = 20; }
+        if ((syscall(61441, h, slice) & 4294967295) != 258) { break; }   # exited (or the wait failed)
+        var now = load64(inp + 24) + load64(err + 24);
+        quiet += slice;
+        if (now != seen) { quiet = 0; seen = now; }
+        if (quiet >= ms) {
+            _win_end_tree(h, 1);
+            syscall(61441, h, 4294967295);
+            _proc_deadline_kills = _proc_deadline_kills + 1;
+            return 0 - 2;
+        }
+    }
+    var keep = _PROC_DEADLINE_MS;                                # the bound has been kept, above
+    _PROC_DEADLINE_MS = 0;
+    var ec = _win_wait_handle(h);
+    _PROC_DEADLINE_MS = keep;
+    return ec;
+}
+
+# Run `args` (a cstr vec) with data[0..n) on its stdin, stdout to NUL and stderr kept in
+# err_buf[0..err_cap), and wait for its EXIT — not for a process it leaves behind holding the pipes.
+# args[0] with no `/`, `\` or `:` is looked up on PATH (path_which: an .exe, never a .bat / .cmd),
+# and the child sees the path found as its own name; it gets this process's environment. Returns the
+# input bytes handed to the child's stdin — fewer than `n` when it ended first — or -1 when nothing
+# ran: an empty argv, a name PATH does not have, a negative `n`, no pipe, no process. `err_len_out`
+# (0: not wanted) gets the stderr bytes kept; what is past `err_cap` is read and dropped.
+# `status_out` is filled as exec_capture_status fills it: [0] the exit code, -2 at the deadline, -1
+# nothing ran or the code is not known; [1] 0. Under proc_set_timeout_ms a child that for that long
+# neither takes input nor writes stderr that is kept, nor exits, is ended with its whole tree.
+# CHANGELOG [6.7.22]
+fn exec_feed(args, data, n, err_buf, err_cap, err_len_out, status_out): i64 {
+    store64(status_out, 0 - 1);
+    store64(status_out + 8, 0);
+    if (err_len_out != 0) { store64(err_len_out, 0); }
+    if (n < 0 || vec_len(args) < 1) { return 0 - 1; }
+    if (err_buf == 0 || err_cap < 0) { err_cap = 0; }
+    var prog = _proc_prog(vec_get(args, 0));
+    if (prog == 0 || _win_feed_calls() == 0) { return 0 - 1; }
+    var argc = vec_len(args);
+    var av = alloc(argc * 8);
+    if (av == 0) { _win_line_oom(); return 0 - 1; }
+    for (var i = 1; i < argc; i += 1) { store64(av + i * 8, vec_get(args, i)); }
+    store64(av, prog);
+    var wcmd = _win_argv_wline(av, argc);
+    if (wcmd == 0) { return 0 - 1; }                            # refused, or out of memory: nothing ran
+    var ip[16];
+    var ep[16];
+    if (_win_pipe_pair(&ip, 8) == 0) { return 0 - 1; }
+    if (_win_pipe_pair(&ep, 0) == 0) { syscall(3, load64(&ip)); syscall(3, load64(&ip + 8)); return 0 - 1; }
+    var inp[_WIN_FEED_STATE];
+    var err[_WIN_FEED_STATE];
+    store64(&err + 40, 0);
+    var pi[24];
+    var ok = 0;
+    # The threads first: a child is never started that nothing would feed or read.
+    if (_win_feed_start(&inp, &_win_feed_writer, load64(&ip + 8), data, n) == 0) { syscall(3, load64(&ip + 8)); }
+    elif (_win_feed_start(&err, &_win_feed_reader, load64(&ep), err_buf, err_cap) == 1) {
+        var nul = sys_open("\\\\.\\NUL", O_WRONLY, 0);
+        if (nul >= 0) {
+            syscall(61443, nul, 1, 1);                          # SetHandleInformation: inheritable
+            ok = _win_create_process_std(wcmd, load64(&ip), nul, load64(&ep + 8), 0, &pi, 1);
+            syscall(3, nul);
+        }
+    }
+    syscall(3, load64(&ip));                                    # the child's ends are the child's alone
+    syscall(3, load64(&ep + 8));
+    var ec = 0 - 1;
+    if (ok != 0) { ec = _win_feed_wait(load64(&pi), &inp, &err); }
+    _win_feed_join(&inp);                                       # (the writer closes its own end)
+    _win_feed_join(&err);
+    if (ok != 0) { _win_feed_rest(&err); }
+    syscall(3, load64(&ep));
+    if (ok == 0) { return 0 - 1; }
+    _win_job_release(load64(&pi), 0);
+    syscall(3, load64(&pi + 8));
+    syscall(3, load64(&pi));
+    if (err_len_out != 0) { store64(err_len_out, load64(&err + 24)); }
+    store64(status_out, ec);
+    return load64(&inp + 24);
 }

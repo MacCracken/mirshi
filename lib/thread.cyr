@@ -21,7 +21,7 @@
 #     THREADS_CONCURRENT and CHAN_BLOCKING, equal on every backend:
 #                     Linux 1 · macOS 1 (arm64 and x86) · Windows 1 · agnos 0 · cx 0
 #                     (x86 macOS was 0 until 6.6.19 started real bsdthread threads there)
-#   chan_try_send / chan_try_recv / chan_close keep one contract on every target. A pool of
+#   chan_try_send / chan_try_recv / chan_close / chan_free keep one contract on every target. A pool of
 #   workers that loop on chan_recv needs CHAN_BLOCKING == 1. CHANGELOG [6.6.16]
 #
 # >>> include "lib/syscalls.cyr"
@@ -37,8 +37,9 @@
 # sync (sync arrives transitively via alloc/atomic/patra) got 3 `duplicate fn`
 # warnings — and if the two impls ever drifted, link order silently picked the
 # winner. Delegating here makes sync the single owner: sync's own #ifdef routing
-# selects the backend (Linux futex / Windows SRWLOCK / macOS __ulock lock / agnos
-# no-op) and include-once dedup collapses the both-included case to one definition.
+# selects the backend (Linux futex / Windows WaitOnAddress (6.7.21; an SRWLOCK before) /
+# macOS __ulock lock / agnos and cx one-thread cell) and include-once dedup collapses the
+# both-included case to one definition.
 # The channel code below (and in thread_win/thread_agnos) uses these symbols;
 # sync.cyr includes its own definers (6.6.9); so does this file — the syscall peer, alloc and
 # mmap.cyr were a Requires line for the caller, and a bare include was a hard error.
@@ -47,6 +48,11 @@ include "lib/syscalls.cyr"
 include "lib/alloc.cyr"
 include "lib/mmap.cyr"
 include "lib/sync.cyr"
+# The channel's block (chan_new / chan_free). Not on cx, whose freelist answers 0: there the channel
+# stays on the heap. CHANGELOG [6.7.22]
+#ifndef CYRIUS_TARGET_CX
+include "lib/freelist.cyr"
+#endif
 
 # v6.0.53: Win32 has no clone/futex — the Linux thread body below (SYS_CLONE +
 # CLONE_* + futex + hand-assembled trampolines) can't even parse under
@@ -61,8 +67,9 @@ include "lib/thread_win.cyr"
 # cooperative-iron single-core model — true threads wait on the 1.46.x
 # kstacks), so route to a single-threaded SERIAL fallback, exactly as the
 # Windows path routes to thread_win.cyr. thread_agnos.cyr runs thread bodies
-# inline and makes mutexes no-ops — correct (if unparallelized) for the
-# spawn-workers-then-join throughput model sigil's crypto batch uses.
+# inline, and lib/sync.cyr's agnos arm gives it a mutex that never waits, its
+# cell recording the hold (CHANGELOG [6.7.21]) — correct (if unparallelized)
+# for the spawn-workers-then-join throughput model sigil's crypto batch uses.
 #ifdef CYRIUS_TARGET_AGNOS
 include "lib/thread_agnos.cyr"
 #endif
@@ -80,7 +87,8 @@ include "lib/thread_agnos.cyr"
 #
 # cx (6.6.11): no peer file. cx compiles the body below with THREADS_CONCURRENT = 0 and
 # thread_create / thread_create_detached returning 0 (failure) — cxvm has one guest thread and
-# no clone; mutex_* come from sync.cyr's cx no-op arm; gettid() is 1; the channel ring works
+# no clone; mutex_* come from sync.cyr's cx arm (it never waits; its cell records the hold,
+# CHANGELOG [6.7.21]); gettid() is 1; the channel ring works
 # single-threaded. _CX_NO_FUTEX: no SYS_FUTEX is ever issued on cx — cxvm hands an unknown
 # syscall to the HOST kernel with guest offsets for pointers, and a Darwin host kills the VM
 # with SIGSYS for it (measured on ecb and ach). A blocking chan_send/chan_recv that would wait
@@ -137,7 +145,8 @@ var THREAD_STACK_SIZE = 2097152;
 # CLONE_SETTLS before the child trampoline runs).
 var THREAD_TLS_SIZE = 4096;
 
-# Thread struct: { tid: i64, stack_base: i64, stack_size: i64 } = 24 bytes
+# Thread struct: { tid: i64, map_base: i64, map_size: i64 } = 24 bytes, at the top of the thread's
+# own stack mapping since 6.7.19 (map_size covers the stack and the TLS block above it).
 var THREAD_SIZE = 24;
 
 # the thread guard-page hardening item: one PROT_NONE guard page below each thread stack. Stacks grow
@@ -160,7 +169,11 @@ fn mmap_stack(size): i64 {
     return 0 - 1;
     #endif
     var prot = PROT_READ | PROT_WRITE;
-    var flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    # MAP_STACK: no huge page here. Linux (6.7 on) lines a mapping of 2 MiB or more up with one, and with huge
+    # pages `always` the thread's first push had the kernel zero all 2 MiB of it. The flag marks the mapping
+    # VM_NOHUGEPAGE; before 6.7 it does nothing. (macOS, Windows and agnos have thread files of their own.)
+    # CHANGELOG [6.7.22]
+    var flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK;
     var base = syscall(SYS_MMAP, 0, size + THREAD_GUARD_SIZE, prot, flags, 0 - 1, 0);
     if (base < 0) { return base; }
     # mprotect the bottom page to PROT_NONE (portable wrapper: syscall 10,
@@ -381,37 +394,33 @@ fn thread_create(fp, arg): i64 {
     #endif
     alloc_init();
     _threads_active = 1;   # v6.3.17 PF-02: arm the shared-heap lock BEFORE the clone below
-    var t = alloc(THREAD_SIZE);
-    if (t == 0) { return 0; }
+    # ONE MAPPING: the stack, then the handle at the stack's top, then the per-thread TLS block
+    # above it (fresh anonymous pages read zero, so its slots start zeroed). The kernel installs
+    # `tls` into the child's %fs (x86_64) or TPIDR_EL0 (aarch64) before the child trampoline runs,
+    # so worker threads get working `thread_local_get/set` slots with no explicit init call.
+    # Neither comes from alloc(): the thread uses its slot block until it exits, and the kernel's
+    # CLONE_CHILD_CLEARTID store lands in the handle when it does. alloc_reset() handed both to the
+    # program's next allocation, so a worker's slots read the program's bytes, its stores wrote
+    # there, and its exit zeroed a word of the program's memory (and thread_join then unmapped
+    # whatever range the program's words named). thread_join's one munmap releases all three, as
+    # the detached thread's single munmap does below. A handle is therefore gone after its join
+    # (join consumes it, as the thread_is_done note says). CHANGELOG [6.7.19]
     var ssize = THREAD_STACK_SIZE;
-    var sbase = mmap_stack(ssize);
+    var msize = ssize + THREAD_TLS_SIZE;
+    var sbase = mmap_stack(msize);
     if (sbase < 0) { return 0; }
+    var tls = sbase + ssize;
+    var t = tls - ((THREAD_SIZE + 15) & (0 - 16));    # the handle, 16-aligned, at the stack's top
     store64(t + 8, sbase);
-    store64(t + 16, ssize);
-    # Stack grows down: child_stack = base + size
-    var child_stack = sbase + ssize;
+    store64(t + 16, msize);
+    # Stack grows down from just below the handle.
+    var child_stack = t;
     # Store function pointer and arg at top of child stack so the
     # asm trampoline in _thread_spawn can pop them after clone.
     child_stack = child_stack - 8;
     store64(child_stack, arg);
     child_stack = child_stack - 8;
     store64(child_stack, fp);
-    # Per-thread TLS block. The kernel installs `tls` into the
-    # child's %fs (x86_64) or TPIDR_EL0 (aarch64) before the child
-    # trampoline runs, so worker threads get working
-    # `thread_local_get/set` slots with no explicit init call.
-    # Unconditional 4KB alloc — negligible per-thread cost, and
-    # lets every worker share the same ABI.
-    var tls = alloc(THREAD_TLS_SIZE);
-    if (tls == 0) {
-        munmap_stack(sbase, ssize);
-        return 0;
-    }
-    var zi = 0;
-    while (zi < THREAD_TLS_SIZE) {
-        store8(tls + zi, 0);
-        zi = zi + 1;
-    }
     # Clone flags for thread
     var flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND;
     flags = flags | CLONE_THREAD | CLONE_SYSVSEM;
@@ -424,7 +433,7 @@ fn thread_create(fp, arg): i64 {
     # the per-thread TLS block at clone time.
     var r = _thread_spawn(flags, child_stack, t, tls);
     if (r < 0) {
-        munmap_stack(sbase, ssize);
+        munmap_stack(sbase, msize);
         return 0;
     }
     # CLONE_PARENT_SETTID has already stored the child tid at
@@ -573,7 +582,7 @@ fn thread_join(t): i64 {
         syscall(SYS_FUTEX, t, FUTEX_WAIT, tid, 0, 0, 0);
         tid = load64(t);
     }
-    # Free the thread stack
+    # Free the thread's mapping: its stack, this handle and its TLS block (thread_create).
     munmap_stack(load64(t + 8), load64(t + 16));
     return 0;
 }
@@ -595,6 +604,7 @@ fn gettid(): i64 {
 # Channel: a bounded MPMC FIFO — a mutex-protected ring whose waiters park on futex words.
 # Header, 56 B and unchanged (consumers read closed@48):
 #   { buf@0, cap@8, head@16, tail@24, count@32, mutex@40, closed@48 }
+# The mutex cell follows the header, and then `buf`, all in one block (6.7.22: chan_free releases it).
 # `buf` holds the cap 8-byte slots, then a 32-byte WAIT BLOCK (6.6.16):
 #   { rseq@0, sseq@8, rwait@16, swait@24 }
 # Receivers park on rseq and senders on sseq; rwait / swait count the threads registered to
@@ -631,7 +641,9 @@ fn gettid(): i64 {
 # tests/gates/toolchain/stdlib_modules_self_sufficient.sh axis 7 pins that (CHAN_BLOCKING = 0).
 # CHANGELOG [6.6.16]
 var CHAN_SIZE = 56;
-var _CHAN_WAITBLK = 32;
+const _CHAN_HDR = 64;              # the header and the mutex cell: the ring starts here
+const _CHAN_WAITBLK = 32;
+const _CHAN_CAP_MAX = 0xFFFFFFFFFFFFFF;   # past it the block's size would wrap
 
 # The wait block sits after the ring's cap slots.
 fn _chan_wb(ch): i64 { return load64(ch) + load64(ch + 8) * 8; }
@@ -693,15 +705,27 @@ fn _chan_take(ch): i64 {
     return v;
 }
 
-# Create a channel with given capacity. Returns 0 if an allocation fails.
+# Create a channel with capacity `cap`. 0 when its block is refused, or for a negative `cap`.
+# One block from lib/freelist.cyr, never alloc(): the 56-byte header, the 8-byte mutex cell, the ring's
+# `cap` slots and the wait block. chan_free gives it back, and neither alloc_reset() nor an alloc_pop()
+# takes it from the threads parked on it. The block may hold an earlier owner's bytes, so every word
+# but the ring's slots is written here. ALLOC_MAX still bounds it. CHANGELOG [6.7.22]
+# cx keeps alloc() for it: its freelist has no memory to give, and chan_free there keeps the block.
 fn chan_new(cap): i64 {
     alloc_init();
-    var ch = alloc(CHAN_SIZE);
+    if (cap < 0 || cap > _CHAN_CAP_MAX) { return 0; }
+    var n = _CHAN_HDR + cap * 8 + _CHAN_WAITBLK;
+    if (n > ALLOC_MAX) { return 0; }
+    #ifdef CYRIUS_TARGET_CX
+    var ch = alloc(n);
+    #endif
+    #ifndef CYRIUS_TARGET_CX
+    var ch = fl_alloc(n);
+    #endif
     if (ch == 0) { return 0; }
-    var buf = alloc(cap * 8 + _CHAN_WAITBLK);
-    if (buf == 0) { return 0; }
-    var mtx = mutex_new();
-    if (mtx == 0) { return 0; }
+    var buf = ch + _CHAN_HDR;
+    var mtx = ch + CHAN_SIZE;
+    _mutex_cell_init(mtx);
     store64(ch, buf);
     store64(ch + 8, cap);
     store64(ch + 16, 0);
@@ -715,6 +739,18 @@ fn chan_new(cap): i64 {
     store64(wb + 16, 0);    # rwait
     store64(wb + 24, 0);    # swait
     return ch;
+}
+
+# Release a channel that no thread is using: its header, ring, wait block and mutex are one freelist
+# block. Returns 0, and 0 for a null channel (a5). What is still queued is dropped, not freed. ⛔ Every
+# thread that could still touch `ch` must be done with it, the ones chan_close woke included: join
+# them first. A send, a receive or a close on a freed channel is a use after free. CHANGELOG [6.7.22]
+# cx has no freelist: the block stays on its heap.
+fn chan_free(ch): i64 {
+    #ifndef CYRIUS_TARGET_CX
+    if (ch != 0) { fl_free(ch); }
+    #endif
+    return 0;
 }
 
 # Send a value. Blocks while the ring is full. Returns 0 on success, or -1 if the channel is

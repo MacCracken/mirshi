@@ -17,6 +17,7 @@ enum MirshiStrat {
     STRAT_EMULATE = 2;     # syscall skipped; supervisor-computed return injected into rax
     STRAT_ENOSYS = 3;      # out-of-M1-surface number — skipped, agnos -1 injected
     STRAT_EMULATE_DONE = 4; # 1.12.3: skipped AND rax already set at the enter stop — the exit stop does nothing
+    STRAT_HELD = 5;        # 1.14.0: not answered yet — the child stays at its enter stop, and the loop answers later
 }
 
 # agnos syscall number -> its Linux x86_64 peer number, for the calls that
@@ -543,6 +544,7 @@ enum MirshiAgnos5713 {
     CM_SET_OK = 7;             # the bits `set` may carry
     CM_CLEAR_OK = 5;           # the bits `clear` may carry (FLUSH is no mode: nothing to clear)
     SEND_DL_D6_US = 8000000;   # the kernel's D6 window (TCP_PROGRESS_US): #109 waits at most this long
+    SC_CONNECT_MS = 8000;      # sock_connect#47's ceiling, the kernel's ~8 s (TCP_CONNECT_US)
 }
 
 # fd_kind#111 for a REAL fd, from its Linux st_mode and whether TCGETS succeeds on it. A char
@@ -593,6 +595,17 @@ fn send_dl_wait_us(dl): i64 {
     if (dl <= 0) { return 0; }
     if (dl > SEND_DL_D6_US) { return SEND_DL_D6_US; }
     return dl;
+}
+
+# sock_connect#47's wait, in ms (1.14.0, agnos 1.57.18). `sp` is its third argument: with bits 63..32 exactly 1
+# (SC_TIMED) `ms` is the caller's own bound — > 0 waits min(ms, the ~8 s ceiling), < 0 the ceiling alone, 0 not at
+# all (the id comes back with the SYN out). Any other `sp` is a source port and the wait is the ceiling: `ms` is
+# then whatever r10 held, and is not looked at.
+fn sc_wait_ms(sp, ms): i64 {
+    if ((sp >> 32) != 1) { return SC_CONNECT_MS; }
+    if (ms < 0) { return SC_CONNECT_MS; }
+    if (ms > SC_CONNECT_MS) { return SC_CONNECT_MS; }
+    return ms;
 }
 
 # Synthesize the Linux 6-arg mmap registers into a caller-owned regs buffer from

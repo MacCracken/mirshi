@@ -38,9 +38,11 @@
 #   tls_read(ctx, buf, maxlen) → bytes read, 0 at the peer's close_notify, or a negative
 #                                TLS_ERR_* (-1 for ctx 0) — the same codes on both backends
 #   tls_set_deadline(ctx, abs_ns) → bound the handshake and every read/write (6.6.13) — 0 / TLS_ERR_*
+#   tls_set_idle_timeout(ctx, ms) → …by inactivity, beside the deadline (6.7.22) — 0 / TLS_ERR_*
+#   tls_pending(ctx)           → plaintext bytes already held for the next tls_read (6.7.22), or TLS_ERR_*
 #   tls_close(ctx)             → 0
 #
-# ctx layout (40 bytes on both backends):
+# ctx layout (48 bytes on libssl since 6.7.22, 40 on native):
 #   +0   SSL_CTX*  (libssl)  /  native ctx (native backend)
 #   +8   SSL*      (libssl, never 0)  /  0  (native backend) — the backend tag every verb reads
 #        (_tls_shim_native, 6.6.17)
@@ -50,6 +52,7 @@
 #        (libssl, 6.6.14 — _TLS_SHIM_OFF_ERR) or a failed tls_connect_complete /
 #        tls_accept_complete recorded (libssl, 6.6.16 — _tls_libssl_complete_fail)  /  unused,
 #        never written (native: the native ctx keeps its own failure state)
+#   +40  the idle timeout in ms, 0 = none (libssl only, 6.7.22 — _TLS_SHIM_OFF_IDLE)
 #
 # Backend (.80, Mini-arc E bite 4): lib/tls.cyr keeps BOTH transports.
 #
@@ -94,6 +97,8 @@ var TLS_ERR_ALERT = 0 - 17;
 var TLS_ERR_PROTOCOL = 0 - 19;
 var TLS_ERR_TIMEOUT = 0 - 22;
 var TLS_ERR_WRONG_THREAD = 0 - 23;
+# Native only — libssl reads the clock itself; defined so a program naming it builds either way (6.7.22).
+var TLS_ERR_CLOCK = 0 - 24;
 #endif
 
 var TLS_BACKEND_LIBSSL = 0;
@@ -144,7 +149,7 @@ fn _tls_backend_is_native(): bool {
 # tls_close ran tls_native_close on its SSL_CTX — which wrote TLS_STATE_CLOSED over the SSL_CTX's
 # second word — and a native ctx's tls_get_session handed libssl its NULL SSL (SIGSEGV, measured).
 #
-# 1 when the 40-byte shim `ctx` (tls_connect_alloc / tls_accept_alloc) is the native backend's.
+# 1 when the shim `ctx` (tls_connect_alloc / tls_accept_alloc) is the native backend's.
 # The tag is +8: libssl's SSL*, never 0 on a libssl shim (both constructors return 0 when SSL_new
 # fails), and always 0 on a native one. (+24 is not: libssl keeps its deadline there, any value.)
 fn _tls_shim_native(ctx): bool {
@@ -207,7 +212,8 @@ enum TlsConst {
 # The libssl shim's size and its sticky-error slot (6.6.14; the layout is at the top of this file).
 enum TlsLibsslShim {
     _TLS_SHIM_OFF_ERR = 32;
-    _TLS_LIBSSL_SHIM_LEN = 40;
+    _TLS_SHIM_OFF_IDLE = 40;       # the idle timeout in ms, 0 = none (tls_set_idle_timeout, 6.7.22)
+    _TLS_LIBSSL_SHIM_LEN = 48;
 }
 
 # _tls_init's latch: 0 not tried / 1 resolving / 2 done (6.6.14). _tls_ok is the verdict.
@@ -283,10 +289,15 @@ var _fn_SSL_write = 0;
 var _fn_SSL_read = 0;
 var _fn_SSL_shutdown = 0;
 var _fn_SSL_get_error = 0;
+var _fn_SSL_pending = 0;       # tls_pending's (6.7.22). Optional: without it tls_pending refuses
 # 6.6.13 (CYRIUS-2026-0016) — libcrypto's error queue, which tells a received alert from a local
 # failure (_tls_ssl_io_ret). Optional: without them a failed read or write is TLS_ERR_PROTOCOL.
 var _fn_ERR_peek_last_error = 0;
 var _fn_ERR_clear_error = 0;
+# 6.7.21 (a22) — libc's errno, which tells a blocking socket's expired timeout (EAGAIN) from the
+# other would-blocks OpenSSL reports (_tls_ssl_nodl_ret). Optional: without it a no-deadline
+# would-block stays TLS_ERR_WOULD_BLOCK, the 6.7.20 answer.
+var _fn_errno_location = 0;
 # 6.6.13 (CYRIUS-2026-0015) — the identity binder's symbols. REQUIRED (in the bail list
 # below): a libssl that cannot bind the leaf to `host` reports tls_available() == 0
 # rather than connecting to whoever holds any chain-valid certificate.
@@ -408,8 +419,11 @@ fn _tls_init_resolve(): i64 {
     _fn_SSL_read                         = fncall2(fn_dlsym, h, "SSL_read");
     _fn_SSL_shutdown                     = fncall2(fn_dlsym, h, "SSL_shutdown");
     _fn_SSL_get_error                    = fncall2(fn_dlsym, h, "SSL_get_error");
+    _fn_SSL_pending                      = fncall2(fn_dlsym, h, "SSL_pending");
     _fn_ERR_peek_last_error              = fncall2(fn_dlsym, h, "ERR_peek_last_error");
     _fn_ERR_clear_error                  = fncall2(fn_dlsym, h, "ERR_clear_error");
+    # libc's, reached through libssl's dependency scope (6.7.21, a22).
+    _fn_errno_location                   = fncall2(fn_dlsym, h, "__errno_location");
     # 6.6.13 (CYRIUS-2026-0015) — host binding; the X509_VERIFY_PARAM_* three live in
     # libcrypto and resolve through the libssl handle under RTLD_GLOBAL.
     _fn_SSL_get0_param                   = fncall2(fn_dlsym, h, "SSL_get0_param");
@@ -616,10 +630,10 @@ fn tls_available(): i64 {
 # handshake reaches and loads the system CA bundle cache (`_tls_native_warm`).
 # RECOMMENDED, NOT REQUIRED: since sigil 3.13.6 each of those inits is race-free and the CA cache
 # publishes once, so concurrent first use from workers is correct without this. What it buys is
-# the first handshake's latency (the P-256 comb, the bundle read) and an end to the thread-pointer
-# probe every `cbank()` makes until the main thread's block exists (two syscalls per call on an
-# x86 kernel without FSGSBASE). Idempotent and safe from any thread; once warmed a call allocates
-# nothing.
+# the first handshake's latency (the P-256 comb, the bundle read), and sigil's thread-local slot
+# settled on the main thread (since sigil 3.14.0 only its handle-less Poly1305 stream reads it —
+# the crypto lanes and `cbank()` are gone). Idempotent and safe from any thread; once warmed a
+# call allocates nothing.
 # libssl backend: `_tls_init()`. That backend is MAIN-THREAD ONLY — see the contract's Thread
 # safety section. Issue 2026-09-30-tls-first-use-thread-race; CHANGELOG [6.6.13].
 fn tls_init_main(): i64 {
@@ -1172,7 +1186,7 @@ fn _tls_libssl_connect_alloc(sock, host, hook_fp, hook_ctx): i64 {
     # alloc → complete transition); tls_close handles either
     # state correctly via SSL_free which works on either
     # connected or unconnected SSL handles. +24 is the deadline (6.6.13: 0 = none), +32 the
-    # sticky error (6.6.14: 0 = none yet).
+    # sticky error (6.6.14: 0 = none yet), +40 the idle timeout (6.7.22: 0 = none).
     var ctx = alloc(_TLS_LIBSSL_SHIM_LEN);
     if (ctx == 0) {
         if (_fn_SSL_free != 0) { fncall1(_fn_SSL_free, ssl); }
@@ -1184,6 +1198,7 @@ fn _tls_libssl_connect_alloc(sock, host, hook_fp, hook_ctx): i64 {
     store64(ctx + 16, sock);
     store64(ctx + 24, 0);
     store64(ctx + _TLS_SHIM_OFF_ERR, 0);
+    store64(ctx + _TLS_SHIM_OFF_IDLE, 0);
     return ctx;
 }
 
@@ -1225,12 +1240,12 @@ fn _tls_libssl_complete(ctx, op): i64 {
         if (_fn_SSL_accept == 0) { return _tls_libssl_complete_fail(ctx, 0); }   # client-only libssl
     }
     var r = 0;
-    if (load64(ctx + 24) != 0) {
+    if (_tls_ssl_bounded(ctx) == 1) {
         r = _tls_ssl_io(ctx, op, 0, 0);
     } else {
         var ssl = load64(ctx + 8);
         if (_fn_ERR_clear_error != 0) { fncall0(_fn_ERR_clear_error); }
-        r = _tls_ssl_io_ret(ssl, _tls_ssl_call(op, ssl, 0, 0, 0));
+        r = _tls_ssl_nodl_ret(ctx, _tls_ssl_call(op, ssl, 0, 0, 0));
     }
     if (r == 1) { return 1; }
     return _tls_libssl_complete_fail(ctx, r);
@@ -1238,9 +1253,10 @@ fn _tls_libssl_complete(ctx, op): i64 {
 
 # Record a failed libssl handshake on the shim and return 0 (what *_complete answers). `code` is
 # the mapped result: a terminal TLS_ERR_* (_tls_ssl_io_ret's IO / ALERT / PROTOCOL, the deadline
-# loop's TIMEOUT) is kept as is. Anything else — 0, a positive count, TLS_ERR_WOULD_BLOCK (a
-# non-blocking socket with no deadline: the contract already calls that a failure, and a later
-# tls_read answering WOULD_BLOCK would invite an endless retry) — becomes TLS_ERR_HANDSHAKE_FAILED.
+# loop's TIMEOUT, the socket's own timeout's TIMEOUT — _tls_ssl_nodl_ret, 6.7.21) is kept as is.
+# Anything else — 0, a positive count, TLS_ERR_WOULD_BLOCK (a non-blocking socket with no
+# deadline: the contract already calls that a failure, and a later tls_read answering WOULD_BLOCK
+# would invite an endless retry) — becomes TLS_ERR_HANDSHAKE_FAILED.
 fn _tls_libssl_complete_fail(ctx, code): i64 {
     var c = code;
     if (c >= 0) { c = TLS_ERR_HANDSHAKE_FAILED; }
@@ -1265,9 +1281,10 @@ fn _tls_libssl_complete_fail(ctx, code): i64 {
 # Native backend: tls_native_set_deadline on the native ctx (which fails with the timeout). libssl
 # backend: the deadline is kept at shim +24 and every SSL_connect / SSL_accept / SSL_read /
 # SSL_write runs non-blocking, driven by SSL_get_error and fd_wait_ready (_tls_ssl_io), with the
-# socket's status flags restored after each call. With no deadline both backends behave exactly
-# as before. Returns 0, TLS_ERR_INVALID_PARAM (ctx 0, abs_ns < 0), or TLS_ERR_NOT_IMPLEMENTED on a
-# libssl without SSL_get_error — a deadline it could not honour is refused, never ignored.
+# socket's status flags restored after each call. With neither a deadline nor an idle timeout both
+# backends behave exactly as before. Returns 0, TLS_ERR_INVALID_PARAM (ctx 0, abs_ns < 0), or
+# TLS_ERR_NOT_IMPLEMENTED on a libssl without SSL_get_error — a deadline it could not honour is
+# refused, never ignored.
 fn tls_set_deadline(ctx, abs_ns): i64 {
     if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
     if (abs_ns < 0) { return TLS_ERR_INVALID_PARAM; }
@@ -1278,6 +1295,71 @@ fn tls_set_deadline(ctx, abs_ns): i64 {
     if (_tls_libssl_thread_ok() == 0) { return TLS_ERR_WRONG_THREAD; }
     store64(ctx + 24, abs_ns);
     return 0;
+}
+
+# An INACTIVITY timeout for the connection, beside the deadline or alone: the handshake and every later
+# tls_read / tls_write that waits `ms` milliseconds with no byte moving ends as at the deadline —
+# tls_read / tls_write return TLS_ERR_TIMEOUT, the *_complete verbs 0 — and it starts again whenever
+# bytes move, so a slow but live transfer goes on (a deadline re-armed per read would cut it). 0 clears
+# it; it may be changed between reads. Set it between the two staged-connect phases to bound the
+# handshake too. While it or a deadline is set the socket's own SO_RCVTIMEO / SO_SNDTIMEO do not apply.
+# Native backend: tls_native_set_idle_timeout. libssl backend: kept at shim +40, applied by the
+# deadline's loop (_tls_ssl_io), which counts a socket that became ready as bytes moving. Returns 0,
+# TLS_ERR_INVALID_PARAM (ctx 0, ms < 0), TLS_ERR_WRONG_THREAD, or TLS_ERR_NOT_IMPLEMENTED on a libssl
+# without SSL_get_error, as tls_set_deadline does. CHANGELOG [6.7.22]
+fn tls_set_idle_timeout(ctx, ms): i64 {
+    if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
+    if (ms < 0) { return TLS_ERR_INVALID_PARAM; }
+    #ifndef CYRIUS_TLS_LIBSSL
+    if (_tls_shim_native(ctx) == 1) { return tls_native_set_idle_timeout(load64(ctx), ms); }
+    #endif
+    if (_fn_SSL_get_error == 0) { return TLS_ERR_NOT_IMPLEMENTED; }
+    if (_tls_libssl_thread_ok() == 0) { return TLS_ERR_WRONG_THREAD; }
+    store64(ctx + _TLS_SHIM_OFF_IDLE, ms);
+    return 0;
+}
+
+# The plaintext bytes the connection already holds, which the next tls_read returns without touching the
+# socket: the rest of a record longer than the last tls_read asked for. 0 when it holds none — wait for
+# the socket to be readable before the next tls_read, or give the connection back to a pool: no byte of
+# a response is left over in it — and 0 on a connection that failed. Bytes still in the socket's receive
+# queue are not counted. Native: tls_native_pending; libssl: SSL_pending. TLS_ERR_INVALID_PARAM for
+# ctx 0, TLS_ERR_WRONG_THREAD, or TLS_ERR_NOT_IMPLEMENTED on a libssl without SSL_pending — never a 0 it
+# cannot know. CHANGELOG [6.7.22]
+fn tls_pending(ctx): i64 {
+    if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
+    #ifndef CYRIUS_TLS_LIBSSL
+    if (_tls_shim_native(ctx) == 1) { return tls_native_pending(load64(ctx)); }
+    #endif
+    if (_fn_SSL_pending == 0) { return TLS_ERR_NOT_IMPLEMENTED; }
+    if (_tls_libssl_thread_ok() == 0) { return TLS_ERR_WRONG_THREAD; }
+    if (load64(ctx + _TLS_SHIM_OFF_ERR) != 0) { return 0; }
+    var ssl = load64(ctx + 8);
+    if (ssl == 0) { return 0; }
+    var n = fncall1(_fn_SSL_pending, ssl) & 0xFFFFFFFF;      # a C int (see _tls_ssl_io_ret)
+    if (n > 0x7FFFFFFF) { return 0; }
+    return n;
+}
+
+# 1 when the libssl shim `ctx` has a deadline (+24) or an idle timeout (+40): its calls then run through
+# the bounded loop (_tls_ssl_io). CHANGELOG [6.7.22]
+fn _tls_ssl_bounded(ctx): i64 {
+    if (load64(ctx + 24) != 0) { return 1; }
+    if (load64(ctx + _TLS_SHIM_OFF_IDLE) != 0) { return 1; }
+    return 0;
+}
+
+# When a wait of the libssl shim `ctx` that starts now ends: the earlier of its deadline and its idle
+# timeout from now (the native _tn_bound's rule, written here because a libssl-only build has no native
+# stack). Called only when one of them is set. CHANGELOG [6.7.22]
+fn _tls_ssl_bound(ctx): i64 {
+    var dl = load64(ctx + 24);
+    var ms = load64(ctx + _TLS_SHIM_OFF_IDLE);
+    if (ms == 0) { return dl; }
+    if (ms > 4000000000000) { ms = 4000000000000; }          # ~126 years: the sum never wraps
+    var b = clock_now_ns() + ms * 1000000;
+    if (dl != 0 && dl < b) { return dl; }
+    return b;
 }
 
 # Wrap an already-connected TCP socket in a TLS session.
@@ -1355,8 +1437,8 @@ fn _tls_native_accept_complete(ctx): i64 {
 #endif
 
 # Phase 1: build a server ctx from DER cert/key (+ optional config hook), return
-# the standard backend shim (40B native [nctx,0,sock,NATIVE] / 40B libssl
-# [ssl_ctx,ssl,sock,deadline,sticky error]) or 0. Configure ALPN/verify in the hook, then drive the
+# the standard backend shim (40B native [nctx,0,sock,NATIVE] / 48B libssl
+# [ssl_ctx,ssl,sock,deadline,sticky error,idle timeout]) or 0. Configure ALPN/verify in the hook, then drive the
 # handshake with tls_accept_complete.
 fn tls_accept_alloc(sock, creds, hook_fp, hook_ctx): i64 {
     #ifndef CYRIUS_TLS_LIBSSL
@@ -1409,6 +1491,7 @@ fn tls_accept_alloc(sock, creds, hook_fp, hook_ctx): i64 {
     store64(ctx + 16, sock);
     store64(ctx + 24, 0);                       # deadline: none (6.6.13)
     store64(ctx + _TLS_SHIM_OFF_ERR, 0);        # sticky error: none yet (6.6.14)
+    store64(ctx + _TLS_SHIM_OFF_IDLE, 0);       # idle timeout: none (6.7.22)
     return ctx;
 }
 
@@ -1453,8 +1536,10 @@ fn tls_accept(sock, cert, cert_len, key, key_len): i64 {
 #       reset_via(a);                            # rewind → flat RSS
 #   }
 #
-# Use arena_new/arena_allocator ONCE (not per connection — arena_free doesn't
-# munmap); reset_via (NOT alloc_reset) between connections. The arena cap must
+# Use arena_new/arena_allocator ONCE and reset_via (NOT alloc_reset) between connections:
+# one arena reused costs nothing per connection; one made and freed per connection keeps
+# 96 bytes each (arena_free hands its chunk to the next arena of that capacity, 6.7.22).
+# The arena cap must
 # cover the worst single handshake, since reset only fires between connections.
 # The libssl backend manages its own memory, so `a` doesn't apply there — it
 # routes to the global tls_accept_alloc. tls_accept_alloc is the a==0 wrapper.
@@ -1491,11 +1576,11 @@ fn tls_write(ctx, buf, len): i64 {
     if (load64(ctx + _TLS_SHIM_OFF_ERR) != 0) { return TLS_ERR_PROTOCOL; }
     var ssl = load64(ctx + 8);
     var sw = 0;
-    if (load64(ctx + 24) != 0) {
+    if (_tls_ssl_bounded(ctx) == 1) {
         sw = _tls_ssl_io(ctx, _TLS_IO_WRITE, buf, len);
     } else {
         if (_fn_ERR_clear_error != 0) { fncall0(_fn_ERR_clear_error); }
-        sw = _tls_ssl_io_ret(ssl, _tls_ssl_call(_TLS_IO_WRITE, ssl, buf, len, 0));
+        sw = _tls_ssl_nodl_ret(ctx, _tls_ssl_call(_TLS_IO_WRITE, ssl, buf, len, 0));
     }
     if (sw == 0) { sw = TLS_ERR_PROTOCOL; }     # a write never succeeds with 0 bytes: shut down
     return _tls_libssl_sticky(ctx, sw);
@@ -1512,10 +1597,10 @@ fn tls_read(ctx, buf, maxlen): i64 {
     # touching SSL (6.6.14) — see _tls_libssl_sticky.
     var se = load64(ctx + _TLS_SHIM_OFF_ERR);
     if (se != 0) { return se; }
-    if (load64(ctx + 24) != 0) { return _tls_libssl_sticky(ctx, _tls_ssl_io(ctx, _TLS_IO_READ, buf, maxlen)); }
+    if (_tls_ssl_bounded(ctx) == 1) { return _tls_libssl_sticky(ctx, _tls_ssl_io(ctx, _TLS_IO_READ, buf, maxlen)); }
     var ssl = load64(ctx + 8);
     if (_fn_ERR_clear_error != 0) { fncall0(_fn_ERR_clear_error); }
-    return _tls_libssl_sticky(ctx, _tls_ssl_io_ret(ssl, _tls_ssl_call(_TLS_IO_READ, ssl, buf, maxlen, 0)));
+    return _tls_libssl_sticky(ctx, _tls_ssl_nodl_ret(ctx, _tls_ssl_call(_TLS_IO_READ, ssl, buf, maxlen, 0)));
 }
 
 # Record a libssl tls_read / tls_write result `r` on the shim and return it. A negative result
@@ -1546,7 +1631,8 @@ fn _tls_libssl_sticky(ctx, r): i64 {
 # queue (cleared before every SSL_read / SSL_write, or a stale entry would decide it):
 #   SSL_ERROR_ZERO_RETURN (6), r == 0  -> 0 (close_notify read; libssl keeps returning it)
 #   SSL_ERROR_ZERO_RETURN (6), r < 0   -> TLS_ERR_PROTOCOL (a write after the peer shut down)
-#   SSL_ERROR_WANT_READ / _WRITE (2/3) -> TLS_ERR_WOULD_BLOCK
+#   SSL_ERROR_WANT_READ / _WRITE (2/3) -> TLS_ERR_WOULD_BLOCK (with no deadline or idle timeout, the
+#                                         socket's own expiring is TLS_ERR_TIMEOUT: _tls_ssl_nodl_ret)
 #   SSL_ERROR_SYSCALL (5)              -> TLS_ERR_IO
 #   SSL_ERROR_SSL (1), a received alert (lib SSL, reason 1000 + description) -> TLS_ERR_ALERT
 #   SSL_ERROR_SSL, unexpected EOF (reason 294: the stream ended with no close_notify) -> TLS_ERR_IO
@@ -1578,6 +1664,76 @@ fn _tls_ssl_io_ret(ssl, r): i64 {
     }
     if (reason == 294) { return TLS_ERR_IO; }                          # SSL_R_UNEXPECTED_EOF_WHILE_READING
     return TLS_ERR_PROTOCOL;
+}
+
+# The answer for one SSL_connect / SSL_accept / SSL_read / SSL_write made with NO deadline, on the
+# caller's own socket (shim +16): _tls_ssl_io_ret's, except that a would-block which is the
+# socket's own timeout expiring (_tls_ssl_sock_timed_out) is TLS_ERR_TIMEOUT. `raw` is the call's
+# raw return; libc's errno is read first, before any libcrypto call can touch it (only raw
+# syscalls run between the call and here: _tls_sigpipe_release).
+# ⛔ 6.7.21 (a22) — WHY. OpenSSL reports an expired SO_RCVTIMEO / SO_SNDTIMEO as a would-block: the
+# blocking recv / send answers EAGAIN, which its socket BIO retries, so SSL_get_error says
+# WANT_READ / WANT_WRITE. A handshake the socket's timeout ended recorded TLS_ERR_HANDSHAKE_FAILED
+# (measured: tls_connect_complete 0 after 202 ms under SO_RCVTIMEO 200 ms), and tls_read /
+# tls_write answered TLS_ERR_WOULD_BLOCK — "call again" — on a blocking socket, where the native
+# backend answers TLS_ERR_TIMEOUT (6.7.21's a10). CHANGELOG [6.7.21]
+fn _tls_ssl_nodl_ret(ctx, raw): i64 {
+    var err = _tls_libc_errno();
+    var ssl = load64(ctx + 8);
+    var res = _tls_ssl_io_ret(ssl, raw);
+    if (res != TLS_ERR_WOULD_BLOCK) { return res; }
+    # A would-block came from SSL_get_error (it is resolved): ask it again which direction waited.
+    var v = raw & 0xFFFFFFFF;
+    if (v > 0x7FFFFFFF) { v -= 0x100000000; }
+    var e = fncall2(_fn_SSL_get_error, ssl, v) & 0xFFFFFFFF;
+    if (_tls_ssl_sock_timed_out(load64(ctx + 16), e, err) == 1) { return TLS_ERR_TIMEOUT; }
+    return res;
+}
+
+# The calling thread's libc errno (libssl is main-thread only), or 0 when libssl is not loaded or
+# its libc has no __errno_location.
+fn _tls_libc_errno(): i64 {
+    if (_fn_errno_location == 0) { return 0; }
+    var p = fncall0(_fn_errno_location);
+    if (p == 0) { return 0; }
+    return load32(p) & 0xFFFFFFFF;
+}
+
+# 1 when a no-deadline libssl would-block — SSL_get_error's `e`, WANT_READ (2) or WANT_WRITE (3),
+# with libc's errno `err` read straight after the call — is socket `fd`'s own timeout expiring
+# (sock_set_recv_timeout / _send_timeout), else 0. All three must hold, read from the socket:
+#   - it is BLOCKING (F_GETFL shows no O_NONBLOCK): a non-blocking socket's would-block is "call
+#     again", TLS_ERR_WOULD_BLOCK, as before;
+#   - the timeout for the direction libssl waited in is armed — WANT_READ: SO_RCVTIMEO, WANT_WRITE:
+#     SO_SNDTIMEO (a non-zero timeval; libssl's read can wait to write, a KeyUpdate's answer, and
+#     its write to read, a TLS 1.2 renegotiation, so the direction is the SSL error's, not the
+#     verb's);
+#   - errno is EAGAIN (11), what a blocking recv / send answers when that timeout expires. An EINTR
+#     (a signal: OpenSSL retries it as a would-block too) stays a would-block.
+# A failed F_GETFL or getsockopt (a closed fd) answers 0. Linux x86_64 only — the libssl backend
+# runs nowhere else (fdlopen); every other target answers 0. CHANGELOG [6.7.21]
+fn _tls_ssl_sock_timed_out(fd, e, err): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    #ifdef CYRIUS_ARCH_X86
+    if (err != 11) { return 0; }                     # EAGAIN (= EWOULDBLOCK)
+    var opt = 0;
+    if (e == 2) { opt = 20; }                        # WANT_READ: SO_RCVTIMEO
+    if (e == 3) { opt = 21; }                        # WANT_WRITE: SO_SNDTIMEO
+    if (opt == 0) { return 0; }
+    var fl = sys_fcntl(fd, 3, 0);                    # F_GETFL
+    if (fl < 0) { return 0; }
+    if ((fl & _fd_o_nonblock()) != 0) { return 0; }  # a non-blocking socket's would-block
+    var tv[16];                                      # 16 BYTES: struct timeval
+    var tl[8];
+    store64(&tv, 0);
+    store64(&tv + 8, 0);
+    store64(&tl, 16);
+    if (syscall(55, fd, 1, opt, &tv, &tl) != 0) { return 0; }   # getsockopt(SOL_SOCKET, opt)
+    if (load64(&tv) == 0 && load64(&tv + 8) == 0) { return 0; }  # no timeout armed
+    return 1;
+    #endif
+    #endif
+    return 0;
 }
 
 # The libssl calls that can WRITE to the socket — every one goes through _tls_ssl_call. The first
@@ -1672,14 +1828,15 @@ fn _tls_sigpipe_release(sp): i64 {
     return 0;
 }
 
-# The libssl backend under a deadline (shim +24, tls_set_deadline): one SSL_connect / SSL_accept /
+# The libssl backend under a deadline (shim +24, tls_set_deadline) or an idle timeout (shim +40,
+# tls_set_idle_timeout, 6.7.22; it starts again each time the socket becomes ready): one SSL_connect / SSL_accept /
 # SSL_read / SSL_write (`op`) with the socket non-blocking for the call. libssl then answers
 # WANT_READ / WANT_WRITE where it would have blocked; the loop waits for that readiness with the
 # time left (fd_wait_ready) and calls again, and libssl resumes where it stopped — it keeps a
 # partial record across WANT_READ — so a peer dripping one byte at a time is bounded as on the
 # native backend. The socket's status flags are restored on every exit. Returns the call's
 # result: bytes (READ / WRITE) or 1 (a completed CONNECT / ACCEPT), 0, or a TLS_ERR_* —
-# _tls_ssl_io_ret's mapping, or TLS_ERR_TIMEOUT once the deadline passes, or TLS_ERR_IO if the
+# _tls_ssl_io_ret's mapping, or TLS_ERR_TIMEOUT once either passes, or TLS_ERR_IO if the
 # socket cannot be made non-blocking or waited on. tls_read / tls_write return it as is;
 # _tls_libssl_complete records a CONNECT / ACCEPT failure from it (6.6.16: it used to collapse
 # those two to 1 / 0 here, and the failure's code was lost).
@@ -1689,14 +1846,15 @@ fn _tls_sigpipe_release(sp): i64 {
 fn _tls_ssl_io(ctx, op, buf, n): i64 {
     var ssl = load64(ctx + 8);
     var sock = load64(ctx + 16);
-    var dl = load64(ctx + 24);
+    var idle = load64(ctx + _TLS_SHIM_OFF_IDLE);
+    var lim = _tls_ssl_bound(ctx);
     var res = TLS_ERR_IO;
     var saved = 0 - 1;
     if (_fn_SSL_get_error != 0) { saved = fd_set_nonblocking(sock); }
     var more = 1;
     if (saved < 0) { more = 0; }
     while (more == 1) {
-        var rem = dl - clock_now_ns();
+        var rem = lim - clock_now_ns();
         if (rem <= 0) {
             res = TLS_ERR_TIMEOUT;
             more = 0;
@@ -1719,6 +1877,7 @@ fn _tls_ssl_io(ctx, op, buf, n): i64 {
                     if (w < 0) {
                         if (w != 0 - 4) { res = TLS_ERR_IO; more = 0; }
                     }
+                    if (w == 1 && idle != 0) { lim = _tls_ssl_bound(ctx); }   # bytes to move: idle starts again
                 } else {
                     res = _tls_ssl_io_ret(ssl, r);
                     more = 0;

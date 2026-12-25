@@ -56,10 +56,9 @@ fn decode_arg(regs, i): i64 {
 }
 
 # ----------------------------------------------------------------------------
-# agnos syscall number -> short name. Covers every number the M1/M2 surface
-# handles (0-35, 40-41, 45-61, 70, 95, 109-111); every other number (incl. the
-# agnos-but-unmirrored 36-39/42-44 and anything else) decodes to "unknown" —
-# the M0 contract for an out-of-surface number.
+# agnos syscall number -> short name, for the trace log. Any number not listed
+# decodes to "unknown" — the M0 contract for an out-of-surface number, which a few
+# handled ones (37, 42, 43, 62, 63) still get.
 # ----------------------------------------------------------------------------
 fn agnos_nr_name(nr): cstring {
     if (nr == 0) { return "exit"; }
@@ -136,12 +135,15 @@ fn agnos_nr_name(nr): cstring {
     if (nr == 111) { return "fd_kind"; }
     if (nr == 112) { return "chdir"; }
     if (nr == 113) { return "getcwd"; }
+    if (nr == 114) { return "power_source"; }
     if (nr == 115) { return "fsync"; }
     return "unknown";
 }
 
 # Number of meaningful arguments for an agnos syscall (per the ABI mirror).
-# Used so the formatter prints the right arity. Unknown numbers -> 0.
+# Used so the formatter prints the right arity. Unknown numbers -> 0. An a4 that is read only when another
+# argument asks for it (epoll_ctl#20 op 3, a timed epoll_wait#21 or sock_connect#47) is not counted: the other
+# calls leave r10 holding anything, and the log is the same bytes for the same program.
 fn agnos_argc(nr): i64 {
     if (nr == 0) { return 1; }    # exit(code)
     if (nr == 1) { return 3; }    # write(fd, buf, len)
@@ -217,6 +219,7 @@ fn agnos_argc(nr): i64 {
     if (nr == 111) { return 1; }  # fd_kind(fd)
     if (nr == 112) { return 2; }  # chdir(path, pathlen)
     if (nr == 113) { return 2; }  # getcwd(buf, cap)
+    if (nr == 114) { return 0; }  # power_source()
     if (nr == 115) { return 1; }  # fsync(fd)
     return 0;
 }

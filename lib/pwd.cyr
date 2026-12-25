@@ -28,7 +28,7 @@
 # Return values (same for all lookups):
 #     1  — found; pwrec + strbuf populated
 #     0  — not found
-#    -1  — /etc/passwd not readable
+#    -1  — /etc/passwd not readable (always on Windows: no database there, 6.7.20)
 #    -2  — strbuf too small for this record
 #
 # Module-internal: we buffer /etc/passwd into a scratch heap
@@ -62,14 +62,22 @@ fn pwd_invalidate_cache(): i64 {
 
 # Returns pointer to buffered /etc/passwd content, and writes the
 # byte count to *out_len. Returns 0 on read failure.
+# ⛔ CYRIUS-2026-0056: never on Windows. There "/etc/passwd" is DRIVE-RELATIVE (C:\etc\passwd), and any
+# local user may create C:\etc, so another user's plant became this program's user database (measured
+# on cass: pwd_getpwnam("root") answered the plant's home). A PE build has no database: 0 here, -1 from
+# every lookup — what a missing /etc/passwd answers on Linux. Accounts there are SIDs. CHANGELOG [6.7.20]
 fn _pwd_load(): i64 {
     if (_pwd_buf_len > 0) { return _pwd_buf; }
+    #ifdef CYRIUS_TARGET_WIN
+    return 0;
+    #else
     if (_pwd_buf == 0) { _pwd_buf = alloc(PWD_BUF_MAX); }
     if (_pwd_buf == 0) { return 0; }
     var n = file_read_all("/etc/passwd", _pwd_buf, PWD_BUF_MAX);
     if (n <= 0) { return 0; }
     _pwd_buf_len = n;
     return _pwd_buf;
+    #endif
 }
 
 # Parse the uid / gid field [p, end): one optional '-', then decimal digits that run to `end`.

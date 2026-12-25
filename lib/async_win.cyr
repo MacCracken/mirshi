@@ -31,16 +31,36 @@
 # (0xF02D) and CreateProcessW (0xF005 / 61445), whose emitters do not extend eax either — and the
 # connect task's bind (0xF025) is checked, not discarded. Same gate, axis 5. CHANGELOG [6.6.17]
 #
+# READINESS PARKS (6.7.21's a9). async_wait_fd / async_wait_writable / async_wait_rw and their
+# deadline forms park the task until a SOCKET is ready, as on Linux / macOS (until 6.7.21 they
+# answered 0 without parking, so a poll-structured task finished at its first return). The wait is
+# AFD poll — IOCTL_AFD_POLL through ntdll!NtDeviceIoControlFile on one \Device\Afd helper handle
+# per runtime, associated with the runtime's port: the wepoll / mio / libuv design. The caller's
+# socket is never associated with the port and its blocking mode is never touched, so it can be
+# parked under one runtime after another. ⛔ Measured on cass (Windows 11): a second poll issued on
+# a socket that already has one in flight is DEAF — never completed by the socket's events, even
+# after the first is cancelled (wine completes both). So a socket has ONE poll at a time, for the
+# union of its waiters' events, in a poll record (`_asw_rec`); a waiter whose direction is not in
+# the poll in flight cancels it, and the cancelled poll's packet issues the next. CHANGELOG [6.7.21]
+#
 # >>> include "lib/fnptr.cyr"
 include "lib/fnptr.cyr"
+# A park's deadline is read on chrono's monotonic clock (QueryPerformanceCounter). 6.7.21.
+include "lib/chrono.cyr"
 
 var TASK_READY = 0;
 var TASK_WAITING = 1;
 var TASK_DONE = 2;
-# Task struct { fp, arg, state, next, wait_fd, result, owned_fd } = 56 bytes (mirror async.cyr).
-var TASK_SIZE = 56;
-# Runtime struct { iocp, tasks, task_count, active, allocator, current } = 48 bytes; rt+0 = IOCP HANDLE.
-var RT_SIZE = 48;
+# Task struct { fp, arg, state, next, wait_fd, result, owned_fd, wait_ev, deadline, timed_out,
+# poll } = 88 bytes. wait_fd @32 = the socket a readiness park waits on (-1 none); wait_ev @56 =
+# what it waits for (async.cyr's bits: 1 readable, 4 writable); deadline @64 = the monotonic ns its
+# park ends at (-1 none); timed_out @72 = 1 when its last park ended at the deadline; poll @80 =
+# the socket's poll record while it is parked (0 none). 56 -> 88 bytes in 6.7.21.
+var TASK_SIZE = 88;
+# Runtime struct { iocp, tasks, task_count, active, allocator, current, afd, polls } = 64 bytes;
+# rt+0 = IOCP HANDLE; afd @48 = the AFD helper handle (0 until the first park, -1 when it could not
+# be opened); polls @56 = the poll records' list. 48 -> 64 bytes in 6.7.21.
+var RT_SIZE = 64;
 
 # WSAStartup is process-global; init once on the first runtime creation.
 var _async_win_started = 0;
@@ -73,6 +93,14 @@ fn _async_win_park(rt): i64 {
 fn _async_win_retire(rt, t): i64 {
     if (t == 0) { return 0; }
     if (load64(t + 16) == TASK_DONE) { return 0; }
+    # A readiness park: leave its socket's poll record, whose poll is cancelled when no other task
+    # waits on it (6.7.21).
+    var rec = load64(t + 80);
+    if (rec != 0) {
+        _asw_unpark(t, 0);
+        store64(t + 16, TASK_DONE);
+        _asw_rec_update(rt, rec);
+    }
     var fp = load64(t);
     var ctx = load64(t + 8);
     if (fp == &_async_timeout_sentinel) {
@@ -129,6 +157,8 @@ fn async_new_in(a): i64 {
     store64(rt + 24, 0);
     store64(rt + 32, a);
     store64(rt + 40, 0);
+    store64(rt + 48, 0);            # the AFD helper: opened at the first readiness park (6.7.21)
+    store64(rt + 56, 0);            # no poll records yet (6.7.21)
     return rt;
 }
 
@@ -148,6 +178,10 @@ fn async_spawn(rt, fp, arg): i64 {
     store64(t + 32, 0 - 1);
     store64(t + 40, 0);
     store64(t + 48, 0 - 1);
+    store64(t + 56, 0);              # wait_ev (6.7.21)
+    store64(t + 64, 0 - 1);          # deadline: none (6.7.21)
+    store64(t + 72, 0);              # timed_out (6.7.21)
+    store64(t + 80, 0);              # poll record: not parked (6.7.21)
     store64(rt + 8, t);
     store64(rt + 16, load64(rt + 16) + 1);
     store64(rt + 24, load64(rt + 24) + 1);
@@ -156,17 +190,19 @@ fn async_spawn(rt, fp, arg): i64 {
 
 # One reactor step. Run every TASK_READY task; if none ran and tasks are parked, drain
 # ONE IOCP completion and wake the owning task (without blocking when a coroutine was kept
-# READY). Returns the count of tasks not yet DONE.
+# READY). The blocking wait is bounded by the soonest parked deadline, and a park whose deadline
+# has passed is ended (`_asw_expire`, 6.7.21). Returns the count of tasks still live (not DONE).
 fn _async_step(rt): i64 {
-    var iocp = load64(rt);
     var active = 0;
     var ran = 0;
     var kept = 0;
+    var prev = load64(rt + 40);
     var t = load64(rt + 8);
     while (t != 0) {
         if (load64(t + 16) == TASK_READY) {
             store64(rt + 40, t);
             var r = fncall1(load64(t), load64(t + 8));
+            store64(rt + 40, prev);         # no task outside its run (lib/async.cyr). 6.7.21
             ran = 1;
             if (load64(t + 16) == TASK_READY) {
                 # A coroutine suspended at an await that did not park stays READY (6.6.11 —
@@ -188,29 +224,364 @@ fn _async_step(rt): i64 {
         t = load64(t + 24);
     }
     if (active > 0) {
-        # Nothing ran: block for a completion. A coroutine kept READY: take one that is already
-        # queued without blocking, so parked tasks are not starved while it runs (6.6.11).
-        var wait_ms = 0 - 1;
-        if (ran == 1) { wait_ms = 0; }
-        if (ran == 0 || kept == 1) {
-            var bytes[8]; store64(&bytes, 0);
-            var key[8]; store64(&key, 0);
-            var ovl[8]; store64(&ovl, 0);
-            syscall(0xF020, iocp, &bytes, &key, &ovl, wait_ms);   # GetQueuedCompletionStatus
-            var lpov = load64(&ovl);
-            if (lpov != 0) {
-                # lpov = ctx (OVERLAPPED @ ctx+0). Recover the task; wake it UNLESS it was
-                # retired (a timeout loser whose overlapped was cancelled by CloseHandle still
-                # posts a STATUS_CANCELLED completion — skip it, don't resurrect a DONE task).
-                var wtask = load64(lpov + 32);           # ctx+32 = task ptr
-                if (load64(wtask + 16) != TASK_DONE) {
-                    store64(lpov + 8, load64(&bytes));    # ctx+8 (InternalHigh) := bytes transferred
-                    store64(wtask + 16, TASK_READY);
+        # Nothing ran: block for a completion, no longer than the soonest parked deadline. A
+        # coroutine kept READY: take one that is already queued without blocking, so parked tasks
+        # are not starved while it runs (6.6.11).
+        if (ran == 0) { _asw_take(rt, _asw_poll_ms(rt)); _asw_expire(rt); }
+        elif (kept == 1) { _asw_take(rt, 0); _asw_expire(rt); }
+    }
+    return active;
+}
+
+# Take ONE completion from the runtime's port, waiting at most `wait_ms` (-1: INFINITE), and wake
+# its owner: a poll record's packet goes to `_asw_rec_packet`; an overlapped op's ctx (OVERLAPPED @
+# ctx+0, the task at ctx+32) wakes its task. 1 when a completion was taken, else 0.
+fn _asw_take(rt, wait_ms): i64 {
+    var bytes[8]; store64(&bytes, 0);
+    var key[8]; store64(&key, 0);
+    var ovl[8]; store64(&ovl, 0);
+    syscall(0xF020, load64(rt), &bytes, &key, &ovl, wait_ms);   # GetQueuedCompletionStatus
+    var lpov = load64(&ovl);
+    if (lpov == 0) { return 0; }
+    if (load64(lpov + 32) == _ASW_REC_TAG) { _asw_rec_packet(rt, lpov); return 1; }
+    # lpov = ctx (OVERLAPPED @ ctx+0). Recover the task; wake it UNLESS it was
+    # retired (a timeout loser whose overlapped was cancelled by CloseHandle still
+    # posts a STATUS_CANCELLED completion — skip it, don't resurrect a DONE task).
+    var wtask = load64(lpov + 32);           # ctx+32 = task ptr
+    if (load64(wtask + 16) != TASK_DONE) {
+        store64(lpov + 8, load64(&bytes));    # ctx+8 (InternalHigh) := bytes transferred
+        store64(wtask + 16, TASK_READY);
+    }
+    return 1;
+}
+
+# ================================================================
+# Readiness parks (6.7.21's a9) — AFD poll. The file head says why one poll per socket.
+# A poll record (from the runtime's allocator, reused: one per socket parked on at the same time):
+#   +0 IO_STATUS_BLOCK (16; 32 reserved, OVERLAPPED-sized)   +32 _ASW_REC_TAG (an op ctx's task)
+#   +40 next record   +48 socket (the key)   +56 the AFD events of the poll in flight
+#   +64 flight: 0 none, 1 a poll in flight, 3 in flight and cancelled
+#   +72 AFD_POLL_INFO { Timeout @72, NumberOfHandles @80, Exclusive @84, Handle @88 (the socket's
+#       base handle), Events @96, Status @100 } = 104 bytes.
+# The IOSB is the poll's ApcContext, so a packet's lpOverlapped IS the record. Real Windows writes
+# the IOSB and the output when the packet is TAKEN (wine when it completes): both are read after
+# GetQueuedCompletionStatus.
+# ================================================================
+const _ASW_REC_SIZE = 104;
+var _ASW_REC_TAG = 1;
+var _asw_nt_open = 0;
+var _asw_nt_ioctl = 0;
+var _asw_nt_cancel = 0;
+
+# Find ntdll's NtOpenFile, NtDeviceIoControlFile and NtCancelIoFileEx (GetModuleHandleA /
+# GetProcAddress, 0xF013 / 0xF014; called through callptr, the 6.6.20 pattern). 0, or -1.
+fn _asw_nt_resolve(): i64 {
+    if (_asw_nt_cancel != 0) { return 0; }
+    var nt = syscall(0xF013, "ntdll.dll");
+    if (nt == 0) { return 0 - 1; }
+    var o = syscall(0xF014, nt, "NtOpenFile");
+    var i = syscall(0xF014, nt, "NtDeviceIoControlFile");
+    var c = syscall(0xF014, nt, "NtCancelIoFileEx");
+    if (o == 0 || i == 0 || c == 0) { return 0 - 1; }
+    _asw_nt_open = o;
+    _asw_nt_ioctl = i;
+    _asw_nt_cancel = c;
+    return 0;
+}
+
+# Open an AFD helper handle (\Device\Afd\Cyrius: SYNCHRONIZE, shared read / write) and associate
+# it with the port `iocp`. The handle, or -1.
+fn _asw_afd_open(iocp): i64 {
+    if (_asw_nt_resolve() < 0) { return 0 - 1; }
+    var name = "\\Device\\Afd\\Cyrius";
+    var n = strlen(name);
+    var wn[64];                                      # the name as UTF-16 (18 units + NUL)
+    for (var i = 0; i < n; i = i + 1) { store16(&wn + i * 2, load8(name + i)); }
+    store16(&wn + n * 2, 0);
+    var us[16];                                      # UNICODE_STRING { Length, MaximumLength, Buffer }
+    store16(&us, n * 2);
+    store16(&us + 2, n * 2 + 2);
+    store32(&us + 4, 0);
+    store64(&us + 8, &wn);
+    var oa[48];                                      # OBJECT_ATTRIBUTES (x64)
+    store64(&oa, 48);
+    store64(&oa + 8, 0);
+    store64(&oa + 16, &us);
+    store64(&oa + 24, 0);
+    store64(&oa + 32, 0);
+    store64(&oa + 40, 0);
+    var io[16]; store64(&io, 0); store64(&io + 8, 0);
+    var h[8]; store64(&h, 0);
+    # NtOpenFile(&h, SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 0): an NTSTATUS
+    if ((callptr(_asw_nt_open, &h, 0x00100000, &oa, &io, 3, 0) & 0xFFFFFFFF) != 0) { return 0 - 1; }
+    var afd = load64(&h);
+    if (syscall(0xF01F, afd, iocp, 0, 0) == 0) { syscall(3, afd); return 0 - 1; }   # into the port
+    return afd;
+}
+
+# The runtime's AFD helper, opened at its first readiness park; -1 when it cannot be.
+fn _asw_afd(rt): i64 {
+    var h = load64(rt + 48);
+    if (h != 0) { return h; }
+    h = _asw_afd_open(load64(rt));
+    store64(rt + 48, h);
+    return h;
+}
+
+# The base (provider) handle of socket `s` (WSAIoctl SIO_BASE_HANDLE through 0xF027), or -1 when
+# `s` is not a socket. Asked at every poll, so a handle value that is closed and reused is right.
+fn _asw_base(s): i64 {
+    var out[8]; store64(&out, 0);
+    var nb[8]; store64(&nb, 0);
+    if ((syscall(0xF027, s, 0x48000022, 0, 0, &out, 8, &nb, 0, 0) & 0xFFFFFFFF) != 0) { return 0 - 1; }
+    var b = load64(&out);
+    if (b == 0 || b == 0 - 1) { return 0 - 1; }
+    return b;
+}
+
+# The AFD events a park on bits `ev` (1 readable, 4 writable) waits for. LOCAL_CLOSE 0x20, ABORT
+# 0x10 and CONNECT_FAIL 0x100 wake every waiter, as epoll reports ERR / HUP unasked; readable adds
+# RECEIVE 0x1, DISCONNECT 0x8 and ACCEPT 0x80; writable adds SEND 0x4.
+fn _asw_afd_events(ev): i64 {
+    var m = 0x130;
+    if ((ev & 1) != 0) { m = m | 0x89; }
+    if ((ev & 4) != 0) { m = m | 0x4; }
+    return m;
+}
+
+# The poll record for socket `s`: the one keyed `s`, else an idle one (no poll in flight, no
+# waiter) re-keyed, else a new one from the runtime's allocator. 0 when that is refused.
+fn _asw_rec(rt, s): i64 {
+    var idle = 0;
+    var r = load64(rt + 56);
+    while (r != 0) {
+        if (load64(r + 48) == s) { return r; }
+        if (idle == 0) {
+            if (load64(r + 64) == 0) {
+                if (_asw_rec_want(rt, r) == 0) { idle = r; }
+            }
+        }
+        r = load64(r + 40);
+    }
+    if (idle != 0) { store64(idle + 48, s); return idle; }
+    r = alloc_via(load64(rt + 32), _ASW_REC_SIZE);
+    if (r == 0) { return 0; }
+    store64(r + 32, _ASW_REC_TAG);
+    store64(r + 40, load64(rt + 56));
+    store64(r + 48, s);
+    store64(r + 56, 0);
+    store64(r + 64, 0);
+    store64(rt + 56, r);
+    return r;
+}
+
+# The union of the AFD events every task parked on record `rec` waits for (0: none waits).
+fn _asw_rec_want(rt, rec): i64 {
+    var m = 0;
+    var t = load64(rt + 8);
+    while (t != 0) {
+        if (load64(t + 16) == TASK_WAITING) {
+            if (load64(t + 80) == rec) { m = m | _asw_afd_events(load64(t + 56)); }
+        }
+        t = load64(t + 24);
+    }
+    return m;
+}
+
+# Issue the poll for `want` on record `rec`'s socket: 0 when it is in flight (pending, or already
+# answered — either way its packet comes), -1 when it could not be issued (no packet comes).
+fn _asw_rec_issue(rt, rec, want): i64 {
+    var base = _asw_base(load64(rec + 48));
+    if (base == 0 - 1) { return 0 - 1; }
+    store64(rec, 0x103);                             # IOSB: STATUS_PENDING
+    store64(rec + 8, 0);
+    store64(rec + 72, 0x7FFFFFFFFFFFFFFF);           # no AFD timeout: the deadline is the reactor's
+    store32(rec + 80, 1);
+    store32(rec + 84, 0);                            # not exclusive
+    store64(rec + 88, base);
+    store32(rec + 96, want);
+    store32(rec + 100, 0);
+    # NtDeviceIoControlFile(afd, NULL, NULL, ApcContext = rec, &iosb = rec, IOCTL_AFD_POLL, in, 32,
+    # out, 32): STATUS_PENDING, or STATUS_SUCCESS when the socket is ready now — a packet either way.
+    # An NTSTATUS is 32 bits: callptr defines eax only (pe_wsa_lasterr_masked.sh axis 3).
+    var st = callptr(_asw_nt_ioctl, load64(rt + 48), 0, 0, rec, rec, 0x12024, rec + 72, 32, rec + 72, 32);
+    if ((st & 0xFFFFFFFF) != 0 && (st & 0xFFFFFFFF) != 0x103) { return 0 - 1; }
+    store64(rec + 56, want);
+    store64(rec + 64, 1);
+    return 0;
+}
+
+# Bring record `rec`'s poll in line with its waiters: none in flight — issue one for their union
+# (none when nobody waits); one in flight that misses a direction they want, or that nobody waits
+# on — cancel it (its packet issues the next: a second poll on the socket would be deaf). 0, or -1
+# when a poll could not be issued: every waiter is then un-parked, to try its I/O.
+fn _asw_rec_update(rt, rec): i64 {
+    var want = _asw_rec_want(rt, rec);
+    var fl = load64(rec + 64);
+    if (fl == 0) {
+        if (want == 0) { return 0; }
+        if (_asw_rec_issue(rt, rec, want) == 0) { return 0; }
+        _asw_rec_wake(rt, rec, 0xFFFFFFFF);
+        return 0 - 1;
+    }
+    if (fl == 3) { return 0; }
+    if (want == 0 || (want & load64(rec + 56)) != want) {
+        var ci[16];
+        callptr(_asw_nt_cancel, load64(rt + 48), rec, &ci);   # NtCancelIoFileEx(afd, &iosb, &io)
+        store64(rec + 64, 3);
+    }
+    return 0;
+}
+
+# Wake every task parked on record `rec` whose events intersect `fired`.
+fn _asw_rec_wake(rt, rec, fired): i64 {
+    var t = load64(rt + 8);
+    while (t != 0) {
+        if (load64(t + 16) == TASK_WAITING) {
+            if (load64(t + 80) == rec) {
+                if ((_asw_afd_events(load64(t + 56)) & fired) != 0) {
+                    _asw_unpark(t, 0);
+                    store64(t + 16, TASK_READY);
                 }
             }
         }
+        t = load64(t + 24);
     }
-    return active;
+    return 0;
+}
+
+# Clear task `t`'s readiness park, recording whether it ended at its deadline (`timed_out`).
+fn _asw_unpark(t, timed_out): i64 {
+    store64(t + 32, 0 - 1);
+    store64(t + 56, 0);
+    store64(t + 64, 0 - 1);
+    store64(t + 72, timed_out);
+    store64(t + 80, 0);
+    return 0;
+}
+
+# Record `rec`'s poll has completed (its packet taken): wake the waiters its events concern — every
+# waiter for a failed poll, or one answered with no event (they try their I/O) — none for a
+# cancelled one (STATUS_CANCELLED 0xC0000120); then issue the poll the waiters left still want.
+fn _asw_rec_packet(rt, rec): i64 {
+    store64(rec + 64, 0);
+    var st = load64(rec) & 0xFFFFFFFF;
+    if (st == 0) {
+        var fired = 0;
+        if (load32(rec + 80) != 0) { fired = load32(rec + 96); }
+        if (fired == 0) { fired = 0xFFFFFFFF; }
+        _asw_rec_wake(rt, rec, fired);
+    } elif (st != 0xC0000120) {
+        _asw_rec_wake(rt, rec, 0xFFFFFFFF);
+    }
+    _asw_rec_update(rt, rec);
+    return 0;
+}
+
+# Park the current task on socket `s` until it is ready for `ev` or `ms` milliseconds pass (`ms` <
+# 0: no deadline). 0 when parked; -1 outside a running task, for a handle that is not a socket (a
+# file, a pipe, a descriptor 0 - 2), or when AFD cannot be reached (nothing parked: fall back to
+# blocking I/O).
+fn _asw_wait(rt, s, ev, ms): i64 {
+    var cur = load64(rt + 40);
+    if (cur == 0) { return 0 - 1; }
+    if (_win_fd_aliases(s) == 1) { return 0 - 1; }   # never a descriptor (6.7.16)
+    if (_asw_afd(rt) == 0 - 1) { return 0 - 1; }
+    var rec = _asw_rec(rt, s);
+    if (rec == 0) { return 0 - 1; }
+    store64(cur + 32, s);
+    store64(cur + 56, ev);
+    store64(cur + 64, _asw_deadline_ns(ms));
+    store64(cur + 72, 0);
+    store64(cur + 80, rec);
+    store64(cur + 16, TASK_WAITING);
+    if (_asw_rec_update(rt, rec) < 0) { return 0 - 1; }   # un-parked by the failed issue
+    return 0;
+}
+
+# The monotonic deadline, in ns, of a park that lasts `ms` milliseconds; -1 (none) when `ms` < 0,
+# or when it would pass 2^62 ns (146 years). Mirror of lib/async.cyr's.
+fn _asw_deadline_ns(ms): i64 {
+    if (ms < 0) { return 0 - 1; }
+    if (ms >= 4611686018427) { return 0 - 1; }
+    return clock_now_ns() + ms * 1000000;
+}
+
+# How long the port may block, in ms, for the soonest parked deadline: -1 (INFINITE) when none, 0
+# when one has passed, else the time left rounded up (a wait that ends early only loops).
+fn _asw_poll_ms(rt): i64 {
+    var soon = 0 - 1;
+    var t = load64(rt + 8);
+    while (t != 0) {
+        if (load64(t + 16) == TASK_WAITING) {
+            var d = load64(t + 64);
+            if (d >= 0) {
+                if (soon < 0 || d < soon) { soon = d; }
+            }
+        }
+        t = load64(t + 24);
+    }
+    if (soon < 0) { return 0 - 1; }
+    var left = soon - clock_now_ns();
+    if (left <= 0) { return 0; }
+    var ms = (left + 999999) / 1000000;
+    if (ms > 2147483647) { ms = 2147483647; }
+    return ms;
+}
+
+# End every readiness park whose deadline has passed: the task READY with timed_out 1, and its
+# record's poll cancelled when no other task waits on it. Returns how many it ended.
+fn _asw_expire(rt): i64 {
+    var now = 0 - 1;
+    var n = 0;
+    var t = load64(rt + 8);
+    while (t != 0) {
+        if (load64(t + 16) == TASK_WAITING) {
+            var d = load64(t + 64);
+            if (d >= 0) {
+                if (now < 0) { now = clock_now_ns(); }
+                if (now >= d) {
+                    var rec = load64(t + 80);
+                    _asw_unpark(t, 1);
+                    store64(t + 16, TASK_READY);
+                    if (rec != 0) { _asw_rec_update(rt, rec); }
+                    n = n + 1;
+                }
+            }
+        }
+        t = load64(t + 24);
+    }
+    return n;
+}
+
+# 1 when some poll record still has a poll in flight (cancelling the ones nobody waits on).
+fn _asw_polls_in_flight(rt): i64 {
+    var any = 0;
+    var r = load64(rt + 56);
+    while (r != 0) {
+        if (load64(r + 64) != 0) {
+            any = 1;
+            _asw_rec_update(rt, r);
+        }
+        r = load64(r + 40);
+    }
+    return any;
+}
+
+# Before the runtime's handles close: take the packet of every poll still in flight (each was
+# cancelled: no task waits any more), at most 5 s, so no poll outlives the memory its record is
+# in (an arena reset after async_run); then close the AFD helper.
+fn _asw_polls_close(rt): i64 {
+    var afd = load64(rt + 48);
+    if (afd == 0 || afd == 0 - 1) { return 0; }
+    var tries = 0;
+    while (tries < 50) {
+        if (_asw_polls_in_flight(rt) == 0) { tries = 50; }
+        else { _asw_take(rt, 100); tries = tries + 1; }
+    }
+    syscall(3, afd);                                  # CloseHandle
+    store64(rt + 48, 0 - 1);
+    return 0;
 }
 
 # Drive the reactor until either watched handle is DONE, or — both 0 — until idle.
@@ -222,9 +593,11 @@ fn _async_pump(rt, until_a, until_b): i64 {
     }
 }
 
-# Run all spawned tasks to completion, then close the runtime's IOCP handle (single-use).
+# Run all spawned tasks to completion, then close the runtime's IOCP handle (single-use) — and the
+# AFD helper, once the polls in flight have answered (6.7.21).
 fn async_run(rt): i64 {
     _async_pump(rt, 0, 0);
+    _asw_polls_close(rt);
     syscall(3, load64(rt));         # CloseHandle(iocp) — syscall(3) → CloseHandle on PE
     return 0;
 }
@@ -268,39 +641,109 @@ fn async_select(rt, handles, n): i64 {
     }
 }
 
-# Cooperative fd-wait / write-wait. On IOCP a task parks on a completion, not readiness,
-# so these are not the parking mechanism (the task-body overlapped ops park via
-# _async_win_park). Present so consumers link. Return 0 (no-op park).
+# Park the running task until socket `fd` is READABLE (data, a pending connection, the peer's
+# close) — the epoll backend's contract, on AFD poll (the readiness parks above). 0 when parked;
+# -1 outside a running task, or for a handle that is not a socket. ⛔ Until 6.7.21 this and its
+# siblings answered 0 WITHOUT parking, so a poll-structured task finished at its first return
+# (6.7.21's a9). CHANGELOG [6.7.21]
 fn async_wait_fd(rt, fd): i64 {
-    return 0;
+    return _asw_wait(rt, fd, 1, 0 - 1);
 }
-# Cooperative write-readiness wait (the async_wait_fd complement). No-op on IOCP.
+# Park until socket `fd` is WRITABLE (a send has room, a connect completed or failed). 6.7.21.
 fn async_wait_writable(rt, fd): i64 {
-    return 0;
+    return _asw_wait(rt, fd, 4, 0 - 1);
 }
 
-# v6.5.26 — read-OR-write wait. On IOCP there is no readiness model to combine, so this is
-# the same no-op park as its two siblings above: a task-body overlapped op is what parks.
-# Present so a consumer written against the epoll backend's async_wait_rw still LINKS and
-# still runs on Windows — the same target-agnostic-surface convention this file already uses.
+# Park until socket `fd` is readable OR writable; the woken task tests which. 6.7.21.
 fn async_wait_rw(rt, fd): i64 {
-    return 0;
+    return _asw_wait(rt, fd, 5, 0 - 1);
 }
 
-# v6.5.26 — one direction of a byte relay. The epoll backend parks until rfd is readable;
-# here the read itself blocks, which is the equivalent wait, so the body is the same shape
-# minus the park. Returns bytes WRITTEN, 0 on clean EOF, a negative error otherwise
-# (-WSAGetLastError for a socket, -1 for a HANDLE).
+# async_wait_fd with a deadline: until `fd` is readable or `ms` milliseconds pass (`ms` < 0: none);
+# async_timed_out tells which. Its socket's poll is cancelled when no other task waits on it.
+# lib/async.cyr states the contract. 6.7.21. CHANGELOG [6.7.21]
+fn async_wait_fd_ms(rt, fd, ms): i64 {
+    return _asw_wait(rt, fd, 1, ms);
+}
+# async_wait_writable with a deadline (`ms` < 0: none). 6.7.21.
+fn async_wait_writable_ms(rt, fd, ms): i64 {
+    return _asw_wait(rt, fd, 4, ms);
+}
+# async_wait_rw with a deadline (`ms` < 0: none). 6.7.21.
+fn async_wait_rw_ms(rt, fd, ms): i64 {
+    return _asw_wait(rt, fd, 5, ms);
+}
+# 1 when the current task's last park ended at its deadline, else 0 (0 outside a running task).
+# 6.7.21.
+fn async_timed_out(rt): i64 {
+    var cur = load64(rt + 40);
+    if (cur == 0) { return 0; }
+    return load64(cur + 72);
+}
+
+# v6.5.26 — one direction of a byte relay. The same contract as every backend (lib/async.cyr
+# states it and why no park): read once, then write what was read — a short send resumes at the
+# remainder, a write answering 0 is -EIO (-5). A would-block send (WSAEWOULDBLOCK, 10035) stops as
+# sendfile does when the source can be moved back (a file HANDLE, its pointer put back by what was
+# read and not sent): the bytes `wfd` took, or -10035 when none. Any other source — a socket, a
+# pipe, a console, whose seek answers -29 (ESPIPE) — waits until `wfd` is writable (fd_wait_ready:
+# WSAPoll, the wait async_await_readable_ms is built on) and sends everything it read. Returns the
+# count relayed (the source's advance), 0 at a clean EOF, or a negative error (-WSAGetLastError
+# for a socket, the HANDLE error otherwise; after a partial write the error only). A send timeout
+# ends the relay with its error on every target — here WSAETIMEDOUT (-10060, an expired
+# SO_SNDTIMEO; Windows leaves such a socket's state indeterminate), on Linux / macOS the -EAGAIN
+# of a blocking socket. 6.7.21's D3: 6.7.20's a16 waited at every would-block. CHANGELOG [6.7.21]
 # ⛔ 6.6.17 — WHY recv / send. This read with sys_read and wrote with sys_write — ReadFile /
 # WriteFile — and on a Winsock SOCKET those do not work: measured on cass over two loopback pairs
 # with five bytes waiting, the read returned 0 (a false EOF) and nothing was relayed, either way
 # round. A socket now goes through recv / send (0xF048 / 0xF047, sign-extended by their emitters);
 # Winsock's WSAENOTSOCK sends a file or pipe HANDLE back to ReadFile / WriteFile (the native TLS
 # transport's _tn_os_read / _tn_os_write rule). CHANGELOG [6.6.17]
+# ⛔ The read asks for no more than one send will (_win_send_chunk, 16 MiB), so one relay is one
+# send on a socket with room: with the read at 1 GiB, a 32 MiB file relayed into a blocking socket
+# was read whole and 16 MiB sent, the rest lost (measured on cass and under wine — the relay then
+# returned the bytes written). CHANGELOG [6.7.20]
 fn async_relay_once(rt, rfd, wfd, buf, len): i64 {
-    var n = _asw_relay_read(rfd, buf, len);
+    var n = _asw_relay_read(rfd, buf, _win_send_chunk(len));
     if (n <= 0) { return n; }
-    return _asw_relay_write(wfd, buf, n);
+    return _asw_relay_write_all(rfd, wfd, buf, n);
+}
+
+# Write the `n` bytes of `buf` read from `rfd` to `wfd` for async_relay_once: `n`; or, stopped at
+# a would-block with `rfd` moved back (6.7.21's D3), the bytes sent, -10035 for none; or the
+# write side's negative error. Only a send answers WSAEWOULDBLOCK, so the wait is always on a
+# socket (WSAPoll knows no other HANDLE).
+fn _asw_relay_write_all(rfd, wfd, buf, n): i64 {
+    var off = 0;
+    while (off < n) {
+        var w = _asw_relay_write(wfd, buf + off, n - off);
+        if (w > 0) {
+            off = off + w;                               # short: resume at the remainder
+        } else {
+            if (w == 0) { return 0 - 5; }               # EIO, as sock_send_all
+            if (w != 0 - 10035) { return w; }           # anything but WSAEWOULDBLOCK is the answer
+            if (_asw_relay_unread(rfd, n - off) == 1) { # D3: stop, as sendfile does
+                if (off > 0) { return off; }
+                return w;                                # -WSAEWOULDBLOCK: nothing taken
+            }
+            var r = fd_wait_ready(wfd, 1, 0 - 1);       # WSAPoll, POLLWRNORM, no timeout
+            if (r < 0) { return r; }
+        }
+    }
+    return n;
+}
+
+# 1 when the relay's source `rfd` was moved back by `k` bytes — the unwritten tail of its read —
+# else 0, the pointer untouched. sys_lseek (SetFilePointerEx) answers -29 for a socket, a pipe and
+# a console (6.7.16's D31), so only a HANDLE that seeks is moved; the seek back must land at
+# `cur - k` (NUL seeks but stays at 0). 6.7.21's D3. CHANGELOG [6.7.21]
+fn _asw_relay_unread(rfd, k): i64 {
+    var cur = sys_lseek(rfd, 0, 1);                     # SEEK_CUR
+    if (cur < k) { return 0; }
+    var to = sys_lseek(rfd, cur - k, 0);                # SEEK_SET
+    if (to == cur - k) { return 1; }
+    if (to >= 0) { sys_lseek(rfd, cur, 0); }            # landed elsewhere: put it back
+    return 0;
 }
 
 # 1 when Winsock's negated error `e` says the handle is not a socket at all: WSAENOTSOCK, or
@@ -322,24 +765,24 @@ fn _asw_wsa_err(): i64 {
 # Read up to `len` bytes from `fd`: recv on a socket, ReadFile on any other HANDLE.
 fn _asw_relay_read(fd, buf, len): i64 {
     if (_win_fd_aliases(fd) == 1) { return 0 - 9; }   # never a descriptor (6.7.16)
-    var n = len;
-    if (n > 0x7FFFFFFF) { n = 0x7FFFFFFF; }          # recv takes an int length
+    var n = _asw_buf_len(len);                       # recv takes an int length (1 GiB: 6.7.19)
     var r = syscall(0xF048, fd, buf, n, 0);          # recv
     if (r >= 0) { return r; }
     var e = _asw_wsa_err();
-    if (_asw_notsock(e) == 1) { return sys_read(fd, buf, len); }
+    if (_asw_notsock(e) == 1) { return sys_read(fd, buf, n); }   # ReadFile's DWORD: the capped n (6.7.19)
     return e;
 }
 
-# Write `len` bytes to `fd`: send on a socket (a short send is legal), WriteFile on any other HANDLE.
+# Write up to `len` bytes to `fd`: send on a socket, WriteFile on any other HANDLE. The send asks
+# for at most 16 MiB (_win_send_chunk: Windows copies a send whole into kernel memory and refuses a
+# large one WSAENOBUFS, CHANGELOG [6.7.20]) — async_relay_once reads no more than that, so a
+# blocking send takes all it read; WriteFile at most 1 GiB (its DWORD, 6.7.19).
 fn _asw_relay_write(fd, buf, len): i64 {
     if (_win_fd_aliases(fd) == 1) { return 0 - 9; }   # never a descriptor (6.7.16)
-    var n = len;
-    if (n > 0x7FFFFFFF) { n = 0x7FFFFFFF; }
-    var w = syscall(0xF047, fd, buf, n, 0);          # send
+    var w = syscall(0xF047, fd, buf, _win_send_chunk(len), 0);    # send
     if (w >= 0) { return w; }
     var e = _asw_wsa_err();
-    if (_asw_notsock(e) == 1) { return sys_write(fd, buf, len); }
+    if (_asw_notsock(e) == 1) { return sys_write(fd, buf, _asw_buf_len(len)); }
     return e;
 }
 
@@ -456,13 +899,24 @@ fn async_accept(rt, listen_sock): i64 {
     return async_spawn(rt, &_async_accept_task, ctx);
 }
 
+# The most one recv or file request here asks for: 1 GiB. WSABUF.len is a 32-bit ULONG, so
+# `store32` of the whole length cut it mod 2^32: a 2^32-byte async_recv asked for 0 bytes and its
+# 0 read as the peer having closed. recv takes an int, ReadFile / WriteFile a DWORD. A short count
+# is legal for every verb that uses it. CHANGELOG [6.7.19] A SEND asks for at most 16 MiB
+# (_win_send_chunk, lib/syscalls_windows.cyr): Windows copies it whole into kernel memory and
+# refused 1 GiB WSAENOBUFS on a busy box (measured on cass). CHANGELOG [6.7.20]
+fn _asw_buf_len(n): i64 {
+    if (n > 1073741824) { return 1073741824; }
+    return n;
+}
+
 # Reactor recv task: issue an overlapped WSARecv on the (IOCP-associated) socket, park;
 # on completion return the byte count (0 = EOF, <0 = error).
 fn _async_recv_task(ctx): i64 {
     if (load64(ctx + 40) == 0) {
         if (_win_fd_aliases(load64(ctx + 48)) == 1) { return 0 - 9; }   # never a descriptor (6.7.16)
         var rt = load64(ctx + 72);
-        store32(ctx + 80, load64(ctx + 64));             # WSABUF.len
+        store32(ctx + 80, _asw_buf_len(load64(ctx + 64)));   # WSABUF.len
         store64(ctx + 88, load64(ctx + 56));             # WSABUF.buf
         store64(ctx, 0); store64(ctx + 8, 0); store64(ctx + 16, 0); store64(ctx + 24, 0);
         store32(ctx + 96, 0);                            # flags (IN/OUT, must persist)
@@ -499,7 +953,7 @@ fn _async_send_task(ctx): i64 {
     if (load64(ctx + 40) == 0) {
         if (_win_fd_aliases(load64(ctx + 48)) == 1) { return 0 - 9; }   # never a descriptor (6.7.16)
         var rt = load64(ctx + 72);
-        store32(ctx + 80, load64(ctx + 64));             # WSABUF.len
+        store32(ctx + 80, _win_send_chunk(load64(ctx + 64)));    # WSABUF.len: 16 MiB at most (6.7.20)
         store64(ctx + 88, load64(ctx + 56));             # WSABUF.buf
         store64(ctx, 0); store64(ctx + 8, 0); store64(ctx + 16, 0); store64(ctx + 24, 0);
         store64(ctx + 32, load64(rt + 40));
@@ -728,38 +1182,34 @@ fn async_interval(rt, fp, arg, ms, tok): i64 {
 # (signalled on exit) bridged to the IOCP, mirroring the Linux fork+exec+pidfd path.
 # argv/envp arrive execve-style (raw NULL-terminated char**); Win32 needs a single
 # UTF-16LE command line + double-NUL env block, so marshal them here. These `_asw_*`
-# helpers are self-contained (only builtins + alloc) so async_win.cyr needs no include
-# of process_win.cyr (whose builders are Vec/Str-typed and drag in the container libs).
+# helpers need only builtins, alloc and lib/syscalls_windows.cyr's shared `_win_argv_wline`, so
+# async_win.cyr needs no include of process_win.cyr (whose builders are Vec/Str-typed and drag
+# in the container libs).
 # ================================================================
 
-# Append cstr `src` (ASCII zero-extended to UTF-16LE) into `wbuf` at byte offset `o`. Returns new o.
+# Append UTF-8 cstr `src` into UTF-16LE `wbuf` at byte offset `o`: each well-formed UTF-8 sequence
+# as its character, any other byte as its Latin-1 unit (`_win_put_char`, lib/syscalls_windows.cyr),
+# so a cyrius child's getenv reads the value the parent set (6.7.19's a13; every byte was
+# zero-extended). A character never takes more units than bytes. Returns the new o.
+# CHANGELOG [6.7.19]
 fn _asw_wappend(wbuf, o, src): i64 {
     var i = 0;
     while (load8(src + i) != 0) {
-        store8(wbuf + o, load8(src + i)); store8(wbuf + o + 1, 0);
-        o = o + 2; i = i + 1;
+        o = _win_put_char(wbuf, o, src + i);
+        i = i + _win_u8_step(src + i);
     }
     return o;
 }
 
-# Build a writable UTF-16LE command line from a NULL-terminated argv (char**), space-joined.
+# The writable UTF-16LE command line for a NULL-terminated argv (char**): each element ONE
+# argument to the child, quoted by `_win_argv_wline`'s rules (lib/syscalls_windows.cyr) — they
+# were space-joined unquoted, so "a b" arrived as two arguments and "" as none (6.7.19's a12).
+# 0 after a named refusal, the heap's included: a failed spawn (6.6.10).
+# CHANGELOG [6.7.19]
 fn _asw_wcmdline(argv): i64 {
-    var total = 0; var i = 0;
-    while (load64(argv + i * 8) != 0) {
-        var p = load64(argv + i * 8); var l = 0;
-        while (load8(p + l) != 0) { l = l + 1; }
-        total = total + l + 1; i = i + 1;
-    }
-    var wbuf = alloc((total + 2) * 2);
-    if (wbuf == 0) { return 0; }                     # out of memory: a failed spawn (6.6.10)
-    var o = 0; var j = 0;
-    while (load64(argv + j * 8) != 0) {
-        if (j > 0) { store8(wbuf + o, 32); store8(wbuf + o + 1, 0); o = o + 2; }   # space
-        o = _asw_wappend(wbuf, o, load64(argv + j * 8));
-        j = j + 1;
-    }
-    store8(wbuf + o, 0); store8(wbuf + o + 1, 0);      # wide NUL
-    return wbuf;
+    var n = 0;
+    while (load64(argv + n * 8) != 0) { n = n + 1; }
+    return _win_argv_wline(argv, n);
 }
 
 # Build a UTF-16LE environment block from a NULL-terminated envp (char**): each entry
@@ -845,7 +1295,7 @@ fn _async_process_task(ctx): i64 {
         var rt = load64(ctx + 48);
         var wcmd = _asw_wcmdline(load64(ctx + 56));
         var wenv = _asw_wenvblock(load64(ctx + 64));
-        if (wcmd == 0 || wenv == 0 - 1) { return 0 - 1; }                 # out of memory
+        if (wcmd == 0 || wenv == 0 - 1) { return 0 - 1; }   # refused, or out of memory: nothing ran
         var pi[24];
         if (_asw_create_process(wcmd, wenv, &pi, ctx + 96) == 0) { return 0 - 1; }   # spawn failed
         var hProcess = load64(&pi + 0);

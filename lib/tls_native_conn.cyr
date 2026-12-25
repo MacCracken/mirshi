@@ -246,20 +246,26 @@ fn tls_native_client_verify_hostname(ctx): i64 {
     var cert = load64(ctx + TLS_CTX_OFF_SERVER_CERT);
     var host = load64(ctx + TLS_CTX_OFF_HOST);
     var host_len = load64(ctx + TLS_CTX_OFF_HOST_LEN);
-    if (cert == 0) { return _tn_ctx_fail(ctx, TLS_ERR_CERT_INVALID); }
+    if (cert == 0) { return _tn_chain_refuse(ctx, _TN_PURPOSE_SERVER, "the peer sent none"); }
     if (host == 0) { return _tn_ctx_fail(ctx, TLS_ERR_INVALID_PARAM); }
     if (host_len <= 0) { return _tn_ctx_fail(ctx, TLS_ERR_INVALID_PARAM); }
     if (_tn_cert_san_match(load64(cert), load64(cert + 8), host, host_len) == 1) {
         return TLS_OK;
     }
+    _tn_log_cert(ctx, _TN_PURPOSE_SERVER, "it does not name this host");
     return _tn_ctx_fail(ctx, TLS_ERR_CERT_HOSTNAME_MISMATCH);
 }
 
-# Set the minimum + maximum TLS protocol version. Both args use the
-# TlsProtocolVersion enum (TLS_VERSION_1_2 / TLS_VERSION_1_3). Default
-# is 1.2 .. 1.3; setting both to 1.2 forces the TLS 1.2 path (so
-# connect()/accept() dispatch to the 1.2 drivers); setting both to 1.3
-# forces 1.3. Returns TLS_OK or TLS_ERR_INVALID_PARAM.
+# Set the minimum + maximum TLS protocol version, before the handshake. Both args use the
+# TlsProtocolVersion enum (TLS_VERSION_1_2 / TLS_VERSION_1_3); a new ctx holds 1.2 .. 1.3.
+# A CLIENT offers its MAXIMUM alone, never both versions: left at its default it offers TLS 1.3 only
+# and fails against a server that speaks only 1.2 (TLS_ERR_ALERT). To reach such a server pin the ctx,
+# in the pre-handshake hook under lib/tls.cyr:
+#   tls_native_set_version_range(handle, TLS_VERSION_1_2, TLS_VERSION_1_2)
+# TLS 1.3 alone stays the default and the using program asks for 1.2 itself (6.7.22's D6, the user,
+# 2026-12-18). A SERVER at its default accepts 1.2 and 1.3 clients; both at 1.3 refuses a 1.2 client
+# (protocol_version), both at 1.2 answers every client with 1.2. Returns TLS_OK or
+# TLS_ERR_INVALID_PARAM. CHANGELOG [6.7.22]
 fn tls_native_set_version_range(ctx, min_ver, max_ver): i64 {
     if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
     if (min_ver != TLS_VERSION_1_2) {
@@ -312,7 +318,9 @@ var _tn_tx_rand = 0;    # fn-ptr: rand(buf, n)          → bytes filled (==n on
 # documented single-transport-per-process model):
 #   - read_fn(handle, buf, n)  → bytes (>0), or <=0 on EOF/error (sys_read sense)
 #   - write_fn(handle, buf, n) → bytes (>0), or <=0 on error (sys_write sense)
-#   - now_fn()                 → wall-clock Unix seconds (0 = unknown)
+#   - now_fn()                 → wall-clock Unix seconds; 0 or less = the clock cannot be read: a
+#     handshake that verifies its peer then fails TLS_ERR_CLOCK, unless the ctx accepts certificates
+#     with their dates unchecked (tls_native_set_time_unchecked). CHANGELOG [6.7.22]
 #   - Pass VALID fn-pointers — like any fn-pointer vtable (cf. the allocator
 #     vtable), a garbage/freed address is undefined behavior; there is no way to
 #     validate an arbitrary address is a real fn.
@@ -322,9 +330,10 @@ var _tn_tx_rand = 0;    # fn-ptr: rand(buf, n)          → bytes filled (==n on
 #   - A coherent set is the caller's responsibility: e.g. a custom read that
 #     polls against a custom now's deadline paired with a blocking default write
 #     can stall — keep the transport's read/write/clock semantics consistent.
-#   - A ctx deadline (tls_native_set_deadline, 6.6.13) bounds a custom transport only
+#   - A ctx deadline (tls_native_set_deadline, 6.6.13) and an idle timeout
+#     (tls_native_set_idle_timeout, 6.7.22) bound a custom transport only
 #     BETWEEN its calls: the handle is opaque and cannot be polled, so read_fn and
-#     write_fn must bound a single call themselves. With no deadline set the deadline
+#     write_fn must bound a single call themselves. With neither set the deadline
 #     code reads no clock at all, so a freestanding host needs no clock_now_ns().
 fn tls_native_set_transport(read_fn, write_fn, now_fn): i64 {
     _tn_tx_read = read_fn;
@@ -352,12 +361,20 @@ fn tls_native_set_entropy(rand_fn): i64 {
 # in any ESYSXLAT table, so on aarch64 (and macOS arm64) svc x8=201 is listen(2),
 # returning a NEGATIVE errno that read as a pre-epoch "now" → every cert looked
 # not-yet-valid → CERT_INVALID. v6.2.3: AGNOS has no clock_gettime — route to
-# time_unix(#46, RTC-derived Unix seconds). Returns 0 if the RTC is unreadable;
-# sigil's _x509_in_window treats now==0 as "skip the window check", so a dead RTC
-# degrades to unchecked validity rather than rejecting every cert. v6.2.4: a
+# time_unix(#46, RTC-derived Unix seconds; 0 if the RTC is unreadable). v6.2.4: a
 # custom transport's now() (if installed) takes precedence — the freestanding-TLS
 # clock hook.
+# The time, always > 0, or 0 when the clock cannot be read: a source that answers 0 or less, a failed
+# clock_gettime. ⚠ 0 must never reach the chain verifier as a time — to sigil's _x509_in_window it
+# means "do not check the dates" — so the callers go through _tn_verify_now, which refuses it.
 fn _tn_now_unix(): i64 {
+    var t = _tn_clock_unix();
+    if (t <= 0) { return 0; }
+    return t;
+}
+
+# The wall clock as its source gives it (see _tn_now_unix): Unix seconds, or 0 or less when unreadable.
+fn _tn_clock_unix(): i64 {
     if (_tn_tx_now != 0) { return fncall0(_tn_tx_now); }
     #ifdef CYRIUS_TARGET_AGNOS
     return sys_time_unix();
@@ -373,16 +390,51 @@ fn _tn_now_unix(): i64 {
     # Windows has no clock_gettime — GetSystemTimeAsFileTime (PE reroute 0xF01B)
     # fills a FILETIME (100ns ticks since 1601-01-01 UTC); /1e7 then subtract the
     # 1601→1970 gap (11644473600 s) for Unix epoch seconds.
+    store64(&ts, 0);
     syscall(0xF01B, &ts);
     return load64(&ts) / 10000000 - 11644473600;
     #endif
     #ifndef CYRIUS_TARGET_MACOS
     #ifndef CYRIUS_TARGET_WIN
-    syscall(228, 0, &ts);   # 0 = CLOCK_REALTIME
+    if (syscall(228, 0, &ts) != 0) { return 0; }   # 0 = CLOCK_REALTIME; a failure fills nothing (6.7.22)
     return load64(&ts);
     #endif
     #endif
     #endif
+}
+
+# Accept the peer's certificates on `ctx` with their dates UNCHECKED (`on` != 0), or check them again
+# (0, the default). For a host with no readable clock — a bare-metal kernel before its RTC is set — that
+# must still connect: a verifying handshake there fails TLS_ERR_CLOCK otherwise. While it is on, an
+# EXPIRED or not-yet-valid certificate is accepted, on a host whose clock does read too; everything else
+# about the chain and the hostname is checked as always. Per connection, client or server; set it before
+# connect / accept (in lib/tls.cyr's pre-handshake hook, on the handle). It changes nothing under
+# TLS_VERIFY_NONE. Returns TLS_OK, or TLS_ERR_INVALID_PARAM for ctx 0. CHANGELOG [6.7.22]
+fn tls_native_set_time_unchecked(ctx, on): i64 {
+    if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
+    var v = 0;
+    if (on != 0) { v = 1; }
+    store64(ctx + TLS_CTX_OFF_TIME_UNCHECKED, v);
+    return TLS_OK;
+}
+
+# The time a handshake of `ctx` judges the peer's certificates at, for _tn_verify_chain: the wall clock;
+# 0 — the verifier's "do not check the dates" — only when the ctx asked for exactly that; or
+# TLS_ERR_CLOCK, the ctx failed with it, when the clock cannot be read.
+# ⛔ 6.7.22 — WHY. An unreadable clock answered 0 and went to the verifier as it was, so a host with a
+# dead RTC, or a now_fn that returns 0, accepted EXPIRED certificates from a trusted CA without a word
+# — one value for "unchecked on purpose" and "the clock failed". A code of its own, so a dead RTC does
+# not read as a bad certificate. Issue
+# 2026-12-10-sigil-tls-a-clock-that-reads-zero-skips-certificate-validity; CHANGELOG [6.7.22]
+fn _tn_verify_now(ctx): i64 {
+    if (load64(ctx + TLS_CTX_OFF_TIME_UNCHECKED) != 0) { return 0; }
+    var now = _tn_now_unix();
+    if (now == 0) {
+        _sigil_log_error("tls_native", "the clock cannot be read, so no certificate's dates can be checked",
+          load64(ctx + TLS_CTX_OFF_HOST));
+        return _tn_ctx_fail(ctx, TLS_ERR_CLOCK);
+    }
+    return now;
 }
 
 # v6.2.28: the entropy leaf every TLS-handshake getrandom site funnels through.
@@ -404,11 +456,15 @@ fn _tn_rand_bytes(buf, n): i64 {
 # verify to a trusted root, and — a TLS identity with no name to bind to is
 # meaningless — a host MUST be set and match a dNSName or iPAddress SAN. An IP
 # connection sets the IP literal as the host (iPAddress-SAN matched).
+# A clock that cannot be read fails it too, TLS_ERR_CLOCK (_tn_verify_now, 6.7.22).
 fn _tn_connect_verify(ctx): i64 {
     if (load64(ctx + TLS_CTX_OFF_VERIFY) == TLS_VERIFY_NONE) { return TLS_OK; }
-    var cr = tls_native_client_verify_chain(ctx, _tn_now_unix());
+    var now = _tn_verify_now(ctx);
+    if (now < 0) { return now; }
+    var cr = tls_native_client_verify_chain(ctx, now);
     if (cr != TLS_OK) { return cr; }
     if (load64(ctx + TLS_CTX_OFF_HOST) == 0) {
+        _tn_log_cert(ctx, _TN_PURPOSE_SERVER, "no host name was given to check it against");
         return _tn_ctx_fail(ctx, TLS_ERR_CERT_HOSTNAME_MISMATCH);
     }
     return tls_native_client_verify_hostname(ctx);
@@ -449,7 +505,7 @@ fn _tn_connect_hs(ctx, sock_fd): i64 {
     tls_native_record_write_header(chrec, TLS_CT_HANDSHAKE, 0x0303, chn);
     memcpy(chrec + TLS_RECORD_HEADER_LEN, ch, chn);
     var chw = _tn_io_write_all(ctx, sock_fd, chrec, chn + TLS_RECORD_HEADER_LEN);
-    if (chw < 0) { return _tn_ctx_fail(ctx, chw); }
+    if (chw < 0) { return _tn_hs_write_fail(ctx, sock_fd, chw, _TN_WR_CLEAR); }
     # Read the ServerHello (plaintext handshake record; one middlebox CCS may come first).
     var cap = TLS_RECORD_MAX_CIPHERTEXT + TLS_RECORD_HEADER_LEN;
     var inbuf = _tn_alloc(ctx, cap);
@@ -477,7 +533,7 @@ fn _tn_connect_hs(ctx, sock_fd): i64 {
         var c2rn = _tn_hs_plain_records(ch2, ch2n, c2rec, c2cap);
         if (c2rn < 0) { return _tn_ctx_fail(ctx, c2rn); }
         var c2w = _tn_io_write_all(ctx, sock_fd, c2rec, c2rn);
-        if (c2w < 0) { return _tn_ctx_fail(ctx, c2w); }
+        if (c2w < 0) { return _tn_hs_write_fail(ctx, sock_fd, c2w, _TN_WR_CLEAR); }
         # The ServerHello (the server's one CCS may come first, after its HelloRetryRequest).
         rl = _tn_read_rec(ctx, sock_fd, inbuf, cap, _TN_CCS_MAY);
         if (rl < 0) { return _tn_read_fail(ctx, rl); }
@@ -506,7 +562,7 @@ fn _tn_connect_hs(ctx, sock_fd): i64 {
     var finn = tls_native_client_finish(ctx, fin, 20480);
     if (finn < 0) { return finn; }
     var fw = _tn_io_write_all(ctx, sock_fd, fin, finn);
-    if (fw < 0) { return _tn_ctx_fail(ctx, fw); }
+    if (fw < 0) { return _tn_hs_write_fail(ctx, sock_fd, fw, _TN_WR_FIN); }
     # Install application-traffic keys (client_finish derived the master).
     var ik = tls_native_install_app_keys(ctx);
     if (ik != TLS_OK) { return ik; }
@@ -523,11 +579,12 @@ fn _tn_connect_hs(ctx, sock_fd): i64 {
 #
 #   > 0                 bytes of application data (tls_native_read only)
 #   0                   the peer's warning-level close_notify. STICKY: every later read is 0.
-#   TLS_ERR_IO          the socket failed, or it closed with no close_notify (truncation). An
-#                       expired SO_RCVTIMEO is this row too: TLS_ERR_TIMEOUT is only the caller's
-#                       own deadline.
-#   TLS_ERR_TIMEOUT     the caller's deadline passed (tls_native_set_deadline) — the network or
-#                       the peer was too slow, nothing was malformed (6.6.13)
+#   TLS_ERR_IO          the socket failed, or it closed with no close_notify (truncation)
+#   TLS_ERR_TIMEOUT     the caller's deadline passed (tls_native_set_deadline), or no byte moved for
+#                       its idle timeout (tls_native_set_idle_timeout, 6.7.22) — the network or
+#                       the peer was too slow, nothing was malformed (6.6.13) — or the socket's
+#                       own receive timeout expired (SO_RCVTIMEO; agnos: the peer's per-socket
+#                       deadline): _tn_sock_timed_out (6.7.21's a10; it was TLS_ERR_IO)
 #   TLS_ERR_BAD_RECORD  a malformed record: a header declaring more than the record ceiling
 #                       (record_overflow — the record reader's own answer since 6.6.13), a frame
 #                       too short to open, an alert that is not exactly 2 bytes, or a non-alert
@@ -548,8 +605,10 @@ fn _tn_connect_hs(ctx, sock_fd): i64 {
 # A warning-level user_canceled is dropped and the read goes on (RFC 8446 §6.1: close_notify
 # follows it). Every negative result FAILS the ctx (_tn_ctx_fail: state ERROR, LAST_ERR = the
 # code) and a later tls_native_read returns LAST_ERR again, so an attacked or truncated stream
-# never reads as a clean end of stream. A record write reports TLS_ERR_IO or TLS_ERR_TIMEOUT and
-# fails the ctx the same way.
+# never reads as a clean end of stream. A record write reports TLS_ERR_IO or TLS_ERR_TIMEOUT (the
+# deadline, the idle timeout, or an expired SO_SNDTIMEO since 6.7.21) and fails the ctx the same way —
+# TLS_ERR_ALERT instead of TLS_ERR_IO when the peer's alert was already queued (_tn_queued_alert; a write
+# of the handshake: _tn_hs_write_fail; 6.7.22).
 # ⛔ 6.6.13 — WHY. A sealed fatal alert left the ctx CONNECTED (the next read went back to the
 # socket), EOF was not sticky, a fatal-level close_notify read as EOF, user_canceled read as an
 # error, an over-length record read as TLS_ERR_IO, and every handshake read site reported the
@@ -613,7 +672,8 @@ fn _tn_hs_plain_alert(ctx, rec, rl): i64 {
 # Socket record I/O (.22) and the per-connection deadline (6.6.13)
 # ----------------------------------------------------------------
 # Every record read and write of a connection goes through the ctx forms below (_tn_io_*), which
-# honour the ctx's deadline (tls_native_set_deadline); with no deadline they are the pre-6.6.13
+# honour the ctx's deadline (tls_native_set_deadline) and its idle timeout
+# (tls_native_set_idle_timeout, 6.7.22); with neither they are the pre-6.6.13
 # loops, reading no clock. The ctx-less _tn_sock_* names are their ctx == 0 forms. v6.2.4: the
 # leaves are the transport vtable's — _tn_tx_read / _tn_tx_write if installed, else the default
 # transport's _tn_os_read / _tn_os_write (6.6.14, below). `fd` is the per-conn handle.
@@ -652,14 +712,66 @@ fn tls_native_set_deadline(ctx, abs_ns): i64 {
     return TLS_OK;
 }
 
+# Set an INACTIVITY timeout for every later read and write of `ctx`, the handshake included: one that
+# waits `ms` milliseconds with no byte moving fails with TLS_ERR_TIMEOUT and the ctx fails with it, as
+# at the deadline. It starts at each call and again whenever bytes move, so a slow but live transfer
+# goes on. 0 (the default) clears it. It works beside the deadline — whichever comes first ends the
+# call — or alone, and may be changed between reads. It bounds by transport as the deadline does
+# (tls_native_set_deadline): a custom transport, and a Windows HANDLE that is not a socket, only
+# between calls; on agnos a tagged socket's write re-arms at the end of a window in which bytes moved,
+# so a stall there ends within two of them. While it or a deadline is set, the socket's own
+# SO_RCVTIMEO / SO_SNDTIMEO do not apply. Returns TLS_OK, or TLS_ERR_INVALID_PARAM for ctx 0 or ms < 0.
+# ⛔ 6.7.22 — WHY. The deadline was the only bound, and it switched the socket's own timeouts off: a
+# client under a request deadline could not say "give up after 5 s of silence" — a peer that stopped
+# mid-record held it to the deadline — and re-arming the deadline per read cut a slow live record.
+# Issue 2026-12-08-native-tls-has-no-idle-timeout-beside-the-deadline; CHANGELOG [6.7.22]
+fn tls_native_set_idle_timeout(ctx, ms): i64 {
+    if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
+    if (ms < 0) { return TLS_ERR_INVALID_PARAM; }
+    store64(ctx + TLS_CTX_OFF_IDLE_MS, ms);
+    return TLS_OK;
+}
+
+# The plaintext bytes `ctx` holds: what the next tls_native_read returns without touching the socket
+# (the rest of a record longer than the last read asked for). 0 when it holds none — that read then
+# waits on the socket, so a caller may wait for readiness itself first, and a pool sees a connection
+# with no leftover bytes — and 0 on a ctx that is not connected: a failed one delivers none. Bytes still
+# in the socket's receive queue are not counted. TLS_ERR_INVALID_PARAM for ctx 0. CHANGELOG [6.7.22]
+fn tls_native_pending(ctx): i64 {
+    if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
+    if (load64(ctx + TLS_CTX_OFF_STATE) != TLS_STATE_CONNECTED) { return 0; }
+    return load64(ctx + TLS_CTX_OFF_READ_HOLD_LEN) - load64(ctx + TLS_CTX_OFF_READ_HOLD_OFF);
+}
+
 # The ctx's deadline, or 0 (none set, or no ctx).
 fn _tn_deadline(ctx): i64 {
     if (ctx == 0) { return 0; }
     return load64(ctx + TLS_CTX_OFF_DEADLINE);
 }
 
-# Wait until `fd` is readable (`want_write` == 0) or writable, or until deadline `dl` passes.
-# Returns 1 ready (an error or hang-up included: the next call reports it), 0 the deadline passed,
+# An idle timeout of `ms` milliseconds in ns, at most ~126 years (so a clock value plus it never wraps).
+fn _tn_idle_to_ns(ms): i64 {
+    if (ms > 4000000000000) { return 4000000000000000000; }
+    return ms * 1000000;
+}
+
+# The ctx's idle timeout in ns, or 0 (none set, or no ctx).
+fn _tn_idle(ctx): i64 {
+    if (ctx == 0) { return 0; }
+    return _tn_idle_to_ns(load64(ctx + TLS_CTX_OFF_IDLE_MS));
+}
+
+# When a wait that starts now ends: the earlier of the deadline `dl` and `idle` ns from now, each 0 for
+# none; 0 when neither is set. Reads the clock only for an idle timeout. CHANGELOG [6.7.22]
+fn _tn_bound(dl, idle): i64 {
+    if (idle == 0) { return dl; }
+    var b = clock_now_ns() + idle;
+    if (dl != 0 && dl < b) { return dl; }
+    return b;
+}
+
+# Wait until `fd` is readable (`want_write` == 0) or writable, or until the bound `dl` (_tn_bound) passes.
+# Returns 1 ready (an error or hang-up included: the next call reports it), 0 the bound passed,
 # or a negative errno (the wait itself failed). An early or interrupted (-EINTR) wake re-checks the
 # clock and waits again.
 fn _tn_wait(fd, want_write, dl): i64 {
@@ -695,8 +807,9 @@ fn _tn_can_poll(): i64 {
 #   Linux    read(2); send(fd, buf, n, MSG_NOSIGNAL) — write(2) for an fd that is not a socket
 #   macOS    read(2) / write(2), the socket set SO_NOSIGPIPE once per connection (_tn_nosigpipe)
 #   Windows  ws2_32 recv / send — ReadFile / WriteFile for a HANDLE that is not a socket
-#   agnos    read / write: the peer routes a tagged socket fd to sock_recv#49 / sock_send#48, and
-#            agnos raises no signal for a dead connection (#48 answers -1)
+#   agnos    read / write: the peer routes a tagged socket fd to sock_recv#49 / sock_send#48 (an
+#            expired send timeout answers -11, 6.7.21's a23), and agnos raises no signal for a dead
+#            connection (#48 answers -1)
 # Each returns the byte count, 0 (read: end of stream), or a negative error: -errno, or on
 # Windows -WSAGetLastError (_tn_eagain and _tn_is_notsock read those).
 # ⛔ 6.6.14 — WHY. (a) The leaves were sys_read / sys_write on every target, and on Windows those
@@ -718,6 +831,26 @@ fn _tn_win_sockerr(): i64 {
     var e = syscall(0xF024) & 0xFFFFFFFF;          # WSAGetLastError
     if (e == 0) { return 0 - 1; }
     return 0 - e;
+}
+
+# 1 when socket `fd` has its receive (`wr` 0: SO_RCVTIMEO, 0x1006) or send (`wr` 1: SO_SNDTIMEO,
+# 0x1005) timeout armed — ws2_32 getsockopt (the 0xF026 reroute, SOL_SOCKET 0xFFFF; a DWORD of
+# milliseconds, as lib/net.cyr's _net_get_timeo reads it) gives a non-zero value — else 0, a read
+# that fails or stores nothing included. Literals: tls_native does not include net.cyr. An fd that
+# only aliases a handle (_win_fd_aliases: `s + 1` IS `s` to Windows) is never asked: it would read
+# the aliased socket's timeout. CHANGELOG [6.7.21]
+fn _tn_win_timeo_armed(fd, wr): i64 {
+    if (_win_fd_aliases(fd) == 1) { return 0; }      # never a descriptor (6.7.16)
+    var opt = 0x1006;
+    if (wr == 1) { opt = 0x1005; }
+    var dw[8];
+    var dlen[8];
+    store64(&dw, 0);
+    store64(&dlen, 4);
+    if ((syscall(0xF026, fd, 0xFFFF, opt, &dw, &dlen) & 0xFFFFFFFF) != 0) { return 0; }
+    if ((load64(&dlen) & 0xFFFFFFFF) < 4) { return 0; }
+    if ((load32(&dw) & 0xFFFFFFFF) == 0) { return 0; }
+    return 1;
 }
 #endif
 
@@ -754,9 +887,9 @@ fn _tn_os_read(fd, buf, n): i64 {
 fn _tn_os_write(fd, buf, n): i64 {
     #ifdef CYRIUS_TARGET_WIN
     if (_win_fd_aliases(fd) == 1) { return 0 - 9; }  # never a descriptor (6.7.16)
-    var len = n;
-    if (len > 0x7FFFFFFF) { len = 0x7FFFFFFF; }       # send takes an int length; a short write is legal
-    var w = syscall(0xF047, fd, buf, len, 0);        # send
+    # At most 16 MiB a send (_win_send_chunk): Windows copies a send whole into kernel memory and
+    # refuses INT_MAX bytes WSAENOBUFS (measured on cass). A short write is legal. CHANGELOG [6.7.20]
+    var w = syscall(0xF047, fd, buf, _win_send_chunk(n), 0);    # send
     if (w >= 0) { return w; }
     var e = _tn_win_sockerr();
     if (_tn_is_notsock(e) == 1) { return sys_write(fd, buf, n); }   # a pipe / file HANDLE
@@ -798,73 +931,165 @@ fn _tn_nosigpipe(ctx, fd): i64 {
     return 0;
 }
 
-# Read exactly `n` bytes from `fd` into `buf` (loops over partial reads) under ctx's deadline.
-# Returns n, TLS_ERR_TIMEOUT when the deadline passes first, or TLS_ERR_IO on EOF / error.
+# 1 when `e`, a default leaf's negative result, is -EINTR: the call was interrupted by a signal
+# before it moved a byte, and the same call is made again. Linux and Darwin (EINTR is 4 on both);
+# Windows and agnos raise no EINTR, so a -4 there is no interruption and is never retried. A
+# custom transport's -4 is the transport's own answer: its callers never ask this.
+# ⛔ 6.7.19 (issues/archived/2026-12-08-native-tls-io-and-nb-connect-fail-on-eintr.md) — WHY. With no
+# deadline the blocking loops below failed the ctx on -EINTR, and Linux never restarts a socket
+# call that SO_RCVTIMEO / SO_SNDTIMEO bounds: a stop/continue (job control, a debugger) or a
+# handler during a handshake, read or write ended the session for good. CHANGELOG [6.7.19]
+fn _tn_eintr(e): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    if (e == 0 - 4) { return 1; }
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    if (e == 0 - 4) { return 1; }
+    #endif
+    return 0;
+}
+
+# 1 when `e`, a default leaf's negative result on `fd` in direction `wr` (0 the read, whose timeout
+# is SO_RCVTIMEO; 1 the write, SO_SNDTIMEO), is the socket's own timeout expiring
+# (sock_set_recv_timeout / _send_timeout) rather than a failure: the read or write then ends
+# TLS_ERR_TIMEOUT, not TLS_ERR_IO (6.7.21's a10). A dead or reset socket is never this.
+#   POSIX    -EAGAIN (Linux 11, Darwin 35) on an fd whose status flags carry no O_NONBLOCK: a
+#            blocking socket answers it only when its timeout expires. A non-blocking socket's
+#            would-block stays a failure — the native transport needs a blocking socket.
+#   Windows  -WSAETIMEDOUT (10060) on a socket whose timeout for `wr` is armed
+#            (_tn_win_timeo_armed). Winsock gives that code two meanings: the timeout expired, or
+#            the connection dropped (a network failure, a peer that stopped answering). A socket
+#            with no timeout armed cannot time out, so there it is the dead connection and stays
+#            a failure, as Linux's ETIMEDOUT does. With one armed the code stays ambiguous and
+#            counts as the timeout. A non-blocking socket answers WSAEWOULDBLOCK (10035), which
+#            stays a failure.
+#   agnos    -11 on a tagged socket: the syscall peer's per-socket deadline expired with nothing
+#            read or sent (sock_recv's poll, sys_write's send loop); a closed or dead conn
+#            answers 0 or -1.
+# A custom transport's results are its own: its callers never ask this.
+# ⛔ 6.7.21 — WHY. Both were TLS_ERR_IO, the dead-socket answer, so a caller that armed a socket
+# timeout could not tell it from a dead connection (sandhi classified by elapsed time, and a slow
+# exchange the peer then reset read as a timeout).
+# Issue 2026-12-08-net-has-no-socket-timeout-getters; CHANGELOG [6.7.21]
+fn _tn_sock_timed_out(fd, e, wr): i64 {
+    #ifdef CYRIUS_TARGET_WIN
+    if (e != 0 - 10060) { return 0; }                # WSAETIMEDOUT
+    return _tn_win_timeo_armed(fd, wr);              # none armed: the connection dropped
+    #endif
+    #ifdef CYRIUS_TARGET_AGNOS
+    if (e == 0 - 11) { return _agnos_is_sock_fd(fd); }
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (e != 0 - _tn_eagain()) { return 0; }
+    var fl = sys_fcntl(fd, 3, 0);                    # F_GETFL
+    if (fl < 0) { return 0; }
+    if ((fl & _fd_o_nonblock()) != 0) { return 0; }  # a non-blocking socket's would-block
+    return 1;
+    #endif
+    #endif
+}
+
+# Read exactly `n` bytes from `fd` into `buf` (loops over partial reads) under ctx's deadline and idle
+# timeout. Returns n, TLS_ERR_TIMEOUT when either passes first — the idle one starts again at every read
+# that moves bytes (6.7.22) — or the socket's own receive timeout
+# expires (_tn_sock_timed_out, 6.7.21), or TLS_ERR_IO on EOF / error. A default-transport read a
+# signal interrupted (_tn_eintr) is made again, after the bound's wait when one is set.
 fn _tn_io_read_full(ctx, fd, buf, n): i64 {
     var dl = _tn_deadline(ctx);
+    var idle = _tn_idle(ctx);
     var rf = _tn_tx_read;
     var poll = 0;
+    var own = 0;
     if (rf == 0) {
         rf = &_tn_os_read;
+        own = 1;
         poll = _tn_can_poll();
         #ifdef CYRIUS_TARGET_AGNOS
-        if (dl != 0) {
-            if (_agnos_is_sock_fd(fd) == 1) { return _tn_agnos_read_full(fd, buf, n, dl); }
+        if (dl != 0 || idle != 0) {
+            if (_agnos_is_sock_fd(fd) == 1) { return _tn_agnos_read_full(fd, buf, n, dl, idle); }
         }
         #endif
     }
+    var lim = _tn_bound(dl, idle);
     var got = 0;
     while (got < n) {
-        if (dl != 0) {
+        if (lim != 0) {
             if (poll == 1) {
-                var wr = _tn_wait(fd, 0, dl);
+                var wr = _tn_wait(fd, 0, lim);
                 if (wr == 0) { return TLS_ERR_TIMEOUT; }
                 if (wr < 0) {
                     if (_tn_is_notsock(wr) == 0) { return TLS_ERR_IO; }
                     poll = 0;                        # a Windows HANDLE: bounded between calls
-                    if (clock_now_ns() >= dl) { return TLS_ERR_TIMEOUT; }
+                    if (clock_now_ns() >= lim) { return TLS_ERR_TIMEOUT; }
                 }
             } else {
-                if (clock_now_ns() >= dl) { return TLS_ERR_TIMEOUT; }
+                if (clock_now_ns() >= lim) { return TLS_ERR_TIMEOUT; }
             }
         }
         var r = fncall3(rf, fd, buf + got, n - got);
+        if (r < 0 && own == 1) {
+            if (_tn_eintr(r) == 1) { continue; }     # interrupted: read again (6.7.19)
+            if (_tn_sock_timed_out(fd, r, 0) == 1) { return TLS_ERR_TIMEOUT; }   # SO_RCVTIMEO (6.7.21)
+        }
         if (r <= 0) { return TLS_ERR_IO; }
         got = got + r;
+        if (idle != 0 && got < n) {
+            # A leaf that cannot be waited on: a call that outlasted the idle timeout is the timeout.
+            if (poll == 0 && clock_now_ns() >= lim) { return TLS_ERR_TIMEOUT; }
+            lim = _tn_bound(dl, idle);
+        }
     }
     return n;
 }
 
-# Write all `len` bytes of `buf` to `fd` (loops over partial writes) under ctx's deadline.
-# Returns len, TLS_ERR_TIMEOUT when the deadline passes first (an expired one before any I/O), or
-# TLS_ERR_IO — a peer that reset the connection included (no SIGPIPE: _tn_os_write).
+# Write all `len` bytes of `buf` to `fd` (loops over partial writes) under ctx's deadline and idle
+# timeout. Returns len, TLS_ERR_TIMEOUT when either passes first (an expired deadline before any I/O; the
+# idle timeout starts again at every write that moves bytes, 6.7.22) or
+# the socket's own send timeout expires (_tn_sock_timed_out, 6.7.21), or TLS_ERR_IO — a peer that
+# reset the connection included (no SIGPIPE: _tn_os_write). A default-transport write a signal
+# interrupted (_tn_eintr) is made again, as _tn_nb_write_all's.
 fn _tn_io_write_all(ctx, fd, buf, len): i64 {
     var dl = _tn_deadline(ctx);
+    var idle = _tn_idle(ctx);
     var wf = _tn_tx_write;
+    var own = 0;
     if (dl != 0) {
         if (clock_now_ns() >= dl) { return TLS_ERR_TIMEOUT; }
     }
     if (wf == 0) {
+        own = 1;
         if (_tn_nosigpipe(ctx, fd) < 0) { return TLS_ERR_IO; }
-        if (dl != 0) {
+        if (dl != 0 || idle != 0) {
             #ifdef CYRIUS_TARGET_AGNOS
-            if (_agnos_is_sock_fd(fd) == 1) { return _tn_agnos_write_all(fd, buf, len, dl); }
+            if (_agnos_is_sock_fd(fd) == 1) { return _tn_agnos_write_all(fd, buf, len, dl, idle); }
             #endif
             if (_tn_can_poll() == 1) {
-                var nb = _tn_nb_write_all(fd, buf, len, dl);
+                var nb = _tn_nb_write_all(fd, buf, len, dl, idle);
                 if (nb != _TN_NB_NOT_SOCK) { return nb; }
             }
         }
         wf = &_tn_os_write;
     }
+    var lim = _tn_bound(dl, idle);
     var sent = 0;
     while (sent < len) {
-        if (dl != 0) {
-            if (clock_now_ns() >= dl) { return TLS_ERR_TIMEOUT; }
+        if (lim != 0) {
+            if (clock_now_ns() >= lim) { return TLS_ERR_TIMEOUT; }
         }
         var w = fncall3(wf, fd, buf + sent, len - sent);
+        if (w < 0 && own == 1) {
+            if (_tn_eintr(w) == 1) { continue; }     # interrupted: write again (6.7.19)
+            if (_tn_sock_timed_out(fd, w, 1) == 1) { return TLS_ERR_TIMEOUT; }   # SO_SNDTIMEO (6.7.21)
+        }
         if (w <= 0) { return TLS_ERR_IO; }
         sent = sent + w;
+        if (idle != 0 && sent < len) {
+            # Not a leaf that can be waited on (see _tn_io_read_full): the call itself is the stall.
+            if (clock_now_ns() >= lim) { return TLS_ERR_TIMEOUT; }
+            lim = _tn_bound(dl, idle);
+        }
     }
     return len;
 }
@@ -893,8 +1118,12 @@ fn _tn_nb_on(fd): i64 {
     if (_win_fd_aliases(fd) == 1) { return 0 - 9; }  # never a descriptor (6.7.16)
     var v[8];
     store64(&v, 1);
-    if (syscall(0xF049, fd, 0x8004667E, &v) != 0) { return _tn_win_sockerr(); }   # FIONBIO
-    return 0;
+    if (syscall(0xF049, fd, 0x8004667E, &v) == 0) { return 0; }   # FIONBIO
+    var e = _tn_win_sockerr();
+    # wine answers WSAEOPNOTSUPP (10045) for a HANDLE that is no socket, Windows WSAENOTSOCK; no socket
+    # refuses FIONBIO with it. So a file under a deadline was TLS_ERR_IO there. CHANGELOG [6.7.22]
+    if (((0 - e) & 0xFFFFFFFF) == 10045) { return 0 - 10038; }
+    return e;
     #endif
     #ifndef CYRIUS_TARGET_WIN
     return fd_set_nonblocking(fd);
@@ -915,12 +1144,14 @@ fn _tn_nb_off(fd, saved): i64 {
     #endif
 }
 
-# The default transport's deadline-bounded write (Linux, macOS, Windows): the fd is non-blocking
+# The default transport's bounded write (Linux, macOS, Windows), under the deadline `dl` and the idle
+# timeout `idle` (ns), either 0 for none: the fd is non-blocking
 # for the duration — a write either moves bytes or answers would-block, which waits for
 # writability with the time left — and it is restored on every exit (_tn_nb_off). The clock is
 # re-checked after each partial write too, so a peer that reads a trickle cannot stretch the call
-# past the deadline. _TN_NB_NOT_SOCK for a Windows HANDLE that is not a socket.
-fn _tn_nb_write_all(fd, buf, len, dl): i64 {
+# past the deadline; each one starts the idle timeout again. _TN_NB_NOT_SOCK for a Windows HANDLE that
+# is not a socket.
+fn _tn_nb_write_all(fd, buf, len, dl, idle): i64 {
     var saved = _tn_nb_on(fd);
     if (saved < 0) {
         if (_tn_is_notsock(saved) == 1) { return _TN_NB_NOT_SOCK; }
@@ -929,19 +1160,21 @@ fn _tn_nb_write_all(fd, buf, len, dl): i64 {
     var res = len;
     var sent = 0;
     var more = 1;
+    var lim = _tn_bound(dl, idle);
     while (more == 1) {
         var w = _tn_os_write(fd, buf + sent, len - sent);
         if (w > 0) {
             sent = sent + w;
+            if (idle != 0 && sent < len) { lim = _tn_bound(dl, idle); }
             if (sent >= len) { more = 0; }
-            elif (clock_now_ns() >= dl) { res = TLS_ERR_TIMEOUT; more = 0; }
+            elif (clock_now_ns() >= lim) { res = TLS_ERR_TIMEOUT; more = 0; }
         } else {
             var again = 0;
             if (w == 0 - _tn_eagain()) { again = 1; }
             if (w == 0 - 4) { again = 1; }                   # EINTR
             if (again == 0) { res = TLS_ERR_IO; more = 0; }
             else {
-                var wr = _tn_wait(fd, 1, dl);
+                var wr = _tn_wait(fd, 1, lim);
                 if (wr == 0) { res = TLS_ERR_TIMEOUT; more = 0; }
                 elif (wr < 0) { res = TLS_ERR_IO; more = 0; }
             }
@@ -952,42 +1185,53 @@ fn _tn_nb_write_all(fd, buf, len, dl): i64 {
 }
 
 #ifdef CYRIUS_TARGET_AGNOS
-# agnos, a tagged socket fd: sock_recv with the time left as its own bound (µs); its -11 is the
-# deadline when the clock agrees, anything else a failure.
-fn _tn_agnos_read_full(fd, buf, n, dl): i64 {
+# agnos, a tagged socket fd: sock_recv with the time left to the bound (_tn_bound of the deadline `dl`
+# and the idle timeout `idle`) as its own (µs); its -11 is the
+# bound passing when the clock agrees, anything else a failure. A read that moves bytes starts `idle` again.
+fn _tn_agnos_read_full(fd, buf, n, dl, idle): i64 {
     var c = _agnos_fd_conn(fd);
     if (c < 0) { return TLS_ERR_IO; }
+    var lim = _tn_bound(dl, idle);
     var got = 0;
     while (got < n) {
-        var rem = dl - clock_now_ns();
+        var rem = lim - clock_now_ns();
         if (rem <= 0) { return TLS_ERR_TIMEOUT; }
         var r = _agnos_sock_recv_block(c, buf + got, n - got, (rem + 999) / 1000);
         if (r <= 0) {
             if (r == 0 - 11) {
-                if (clock_now_ns() >= dl) { return TLS_ERR_TIMEOUT; }
+                if (clock_now_ns() >= lim) { return TLS_ERR_TIMEOUT; }
             }
             return TLS_ERR_IO;
         }
         got = got + r;
+        if (idle != 0 && got < n) { lim = _tn_bound(dl, idle); }
     }
     return n;
 }
 
-# agnos, a tagged socket fd: one sock_send loop whose bound is the WHOLE transfer (rearm 0), the
-# time left in µs.
-fn _tn_agnos_write_all(fd, buf, len, dl): i64 {
+# agnos, a tagged socket fd: sock_send loops that each bound a WHOLE transfer (rearm 0) by the time left
+# in µs. With a deadline alone there is one. With an idle timeout, one that ends at the idle bound with
+# a partial count is followed by the next, from where it stopped; one that moved nothing ends the write.
+fn _tn_agnos_write_all(fd, buf, len, dl, idle): i64 {
     var c = _agnos_fd_conn(fd);
     if (c < 0) { return TLS_ERR_IO; }
-    var rem = dl - clock_now_ns();
-    if (rem <= 0) { return TLS_ERR_TIMEOUT; }
-    var w = _agnos_sock_send_dl(c, buf, len, (rem + 999) / 1000, 0);
-    if (w == len) { return len; }
-    if (clock_now_ns() >= dl) { return TLS_ERR_TIMEOUT; }
+    var sent = 0;
+    while (1 == 1) {
+        var lim = _tn_bound(dl, idle);
+        var rem = lim - clock_now_ns();
+        if (rem <= 0) { return TLS_ERR_TIMEOUT; }
+        var w = _agnos_sock_send_dl(c, buf + sent, len - sent, (rem + 999) / 1000, 0);
+        if (w == len - sent) { return len; }
+        if (clock_now_ns() < lim) { return TLS_ERR_IO; }     # short before the bound: the conn died
+        if (w <= 0) { return TLS_ERR_TIMEOUT; }
+        if (lim == dl) { return TLS_ERR_TIMEOUT; }            # the deadline, not the idle timeout
+        sent = sent + w;
+    }
     return TLS_ERR_IO;
 }
 #endif
 
-# Read one TLS record from `fd` under ctx's deadline: the 5-byte header, then the header-declared
+# Read one TLS record from `fd` under ctx's deadline and idle timeout: the 5-byte header, then the header-declared
 # fragment. Returns the total record length (5 + length), or a negative TLS_ERR_*: the reader's
 # own TLS_ERR_IO / TLS_ERR_TIMEOUT, TLS_ERR_BAD_RECORD for a header declaring more than
 # TLS_RECORD_MAX_CIPHERTEXT (record_overflow, RFC 8446 §5.2 — checked before the caller's buffer),
@@ -1058,15 +1302,22 @@ fn _tn_read_rec(ctx, fd, buf, cap, policy): i64 {
         return rl;
     }
     if (policy == _TN_CCS_REFUSE) { return _tn_ccs_violation(ctx, fd); }
-    if (rl != TLS_RECORD_HEADER_LEN + 1) { return _tn_ccs_violation(ctx, fd); }
-    if ((load8(buf + TLS_RECORD_HEADER_LEN) & 0xFF) != 1) { return _tn_ccs_violation(ctx, fd); }
-    var st = load64(ctx + TLS_CTX_OFF_CCS_STATE);
-    if ((st & 1) != 0) { return _tn_ccs_violation(ctx, fd); }        # one per connection
-    store64(ctx + TLS_CTX_OFF_CCS_STATE, st | 1);
+    if (_tn_ccs_take(ctx, buf, rl) == 0) { return _tn_ccs_violation(ctx, fd); }
     rl = _tn_io_read_record(ctx, fd, buf, cap);
     if (rl < 0) { return rl; }
     if ((load8(buf) & 0xFF) == TLS_CT_CHANGE_CIPHER_SPEC) { return _tn_ccs_violation(ctx, fd); }
     return rl;
+}
+
+# The CCS record `rec` (`rl` bytes) is the peer's one CCS, exactly the byte 1: recorded in CCS_STATE, 1. Else
+# (a second one, a malformed one) 0.
+fn _tn_ccs_take(ctx, rec, rl): i64 {
+    if (rl != TLS_RECORD_HEADER_LEN + 1) { return 0; }
+    if ((load8(rec + TLS_RECORD_HEADER_LEN) & 0xFF) != 1) { return 0; }
+    var st = load64(ctx + TLS_CTX_OFF_CCS_STATE);
+    if ((st & 1) != 0) { return 0; }                 # one per connection
+    store64(ctx + TLS_CTX_OFF_CCS_STATE, st | 1);
+    return 1;
 }
 
 # A CCS outside its window: tell the peer (unexpected_message, RFC 8446 §5) and fail the ctx.
@@ -1238,7 +1489,7 @@ fn _tn_accept_hs(ctx, sock_fd): i64 {
         memcpy(hrrec + TLS_RECORD_HEADER_LEN, sh, sh_len);
         if (ccs_n > 0) { tls_native_ccs_record_write(hrrec + TLS_RECORD_HEADER_LEN + sh_len); }
         var hrw = _tn_io_write_all(ctx, sock_fd, hrrec, sh_len + TLS_RECORD_HEADER_LEN + ccs_n);
-        if (hrw < 0) { return _tn_ctx_fail(ctx, hrw); }
+        if (hrw < 0) { return _tn_hs_write_fail(ctx, sock_fd, hrw, _TN_WR_CLEAR); }
         ccs_n = 0;                                     # it went after the HelloRetryRequest
         # The second ClientHello (plaintext; the client may send its one CCS first).
         var rl2 = _tn_read_rec(ctx, sock_fd, inbuf, cap, _TN_CCS_MAY);
@@ -1268,7 +1519,7 @@ fn _tn_accept_hs(ctx, sock_fd): i64 {
     memcpy(shrec + TLS_RECORD_HEADER_LEN, sh, sh_len);
     if (ccs_n > 0) { tls_native_ccs_record_write(shrec + TLS_RECORD_HEADER_LEN + sh_len); }
     var shw = _tn_io_write_all(ctx, sock_fd, shrec, sh_len + TLS_RECORD_HEADER_LEN + ccs_n);
-    if (shw < 0) { return _tn_ctx_fail(ctx, shw); }
+    if (shw < 0) { return _tn_hs_write_fail(ctx, sock_fd, shw, _TN_WR_CLEAR); }
     # Derive + install handshake-traffic keys (transcript is at CH..SH).
     var dr = tls_native_server_derive_handshake(ctx);
     if (dr != TLS_OK) { return dr; }
@@ -1287,7 +1538,7 @@ fn _tn_accept_hs(ctx, sock_fd): i64 {
     var flrec_len = tls_native_server_seal_handshake(ctx, flight, fl_len, flrec, fl_len + 64);
     if (flrec_len < 0) { return flrec_len; }
     var flw = _tn_io_write_all(ctx, sock_fd, flrec, flrec_len);
-    if (flw < 0) { return _tn_ctx_fail(ctx, flw); }
+    if (flw < 0) { return _tn_hs_write_fail(ctx, sock_fd, flw, _TN_WR_HS); }
     # Derive the master + application-traffic secrets over CH..serverFinished
     # (RFC 8446 §7.1 — now, before the client's Finished extends the
     # transcript) and install the app keys so post-handshake write/read work.
@@ -1370,9 +1621,152 @@ fn _tn_ctx_buf(ctx, off, n): i64 {
     return b;
 }
 
+# Read exactly `n` bytes ALREADY QUEUED on `fd` into `buf`, never waiting: 1, or 0 when fewer are there, the
+# stream ended, or the read failed. Every read follows a readiness check of 0 ms, so none can block.
+fn _tn_queued_full(fd, buf, n): i64 {
+    var got = 0;
+    while (got < n) {
+        if (fd_wait_ready(fd, 0, 0) != 1) { return 0; }
+        var r = _tn_os_read(fd, buf + got, n - got);
+        if (r > 0) { got = got + r; }
+        elif (_tn_eintr(r) == 0) { return 0; }
+    }
+    return 1;
+}
+
+# One whole record ALREADY QUEUED on `fd` into `buf` (a header and TLS_RECORD_MAX_CIPHERTEXT bytes), never
+# waiting: its length, or 0 when there is none — half of one, or one past the ceiling, included.
+fn _tn_queued_rec(fd, buf): i64 {
+    if (_tn_queued_full(fd, buf, TLS_RECORD_HEADER_LEN) == 0) { return 0; }
+    var len = _tn_be16_r(buf + 3);
+    if (len > TLS_RECORD_MAX_CIPHERTEXT) { return 0; }
+    if (_tn_queued_full(fd, buf + TLS_RECORD_HEADER_LEN, len) == 0) { return 0; }
+    return TLS_RECORD_HEADER_LEN + len;
+}
+
+# Where a queued record is read: the ctx's READ buffer, its decrypt scratch behind the record. 0 when the socket
+# cannot be asked — a custom transport's handle is opaque — or there is no memory for it.
+fn _tn_queued_buf(ctx): i64 {
+    if (_tn_tx_read != 0) { return 0; }
+    if (_tn_tx_write != 0) { return 0; }
+    return _tn_ctx_buf(ctx, TLS_CTX_OFF_READ_BUF,
+      TLS_RECORD_MAX_CIPHERTEXT + TLS_RECORD_HEADER_LEN + TLS_RECORD_MAX_CIPHERTEXT);
+}
+
+# What a record write that failed TLS_ERR_IO on the connected `ctx` reports: TLS_ERR_ALERT when the records
+# the peer had already sent — queued on `fd`, read without waiting — open to an alert, else TLS_ERR_IO. Only
+# an alert that AUTHENTICATES counts (_tn_queued_app). A close_notify ends it: the stream was over. The default
+# transport only: a custom one cannot be asked what is queued, nor can an agnos kernel before 1.57.18 (its
+# fd_wait_ready declines). A write of the handshake asks _tn_hs_queued_alert instead.
+# ⛔ 6.7.22 — WHY. A server that refuses the client's certificate in TLS 1.3 sends its alert after the
+# client's handshake completed, and closes with the client's bytes unread, so its kernel resets the
+# connection: the client's next write failed the ctx TLS_ERR_IO with the alert unread in the receive
+# queue, and every read answered TLS_ERR_IO — a refusal read as a dead socket, which a client may retry.
+# Issue 2026-12-08-native-tls-loses-the-peer-alert-behind-a-failed-write; CHANGELOG [6.7.22]
+fn _tn_queued_alert(ctx, fd): i64 {
+    if (load64(ctx + TLS_CTX_OFF_PEER_CLOSED) != 0) { return TLS_ERR_IO; }   # nothing after it is read
+    var inbuf = _tn_queued_buf(ctx);
+    if (inbuf == 0) { return TLS_ERR_IO; }
+    return _tn_queued_app(ctx, fd, inbuf, 0, 0);
+}
+
+# The peer's queued records from its Finished on, each opened as tls_native_read opens it: TLS_ERR_ALERT at an
+# alert, else TLS_ERR_IO. `rl` is the length of a record already in `inbuf` (_tn_queued_buf), or 0. A ticket is
+# skipped, a KeyUpdate rotates the receive keys and is not answered (the write side is gone), application data is
+# dropped as the failed ctx drops it; held plaintext is not touched. Half a record, any error, or
+# TLS_POST_HANDSHAKE_DRAIN_MAX records with no alert end it — and so does a close_notify, unless `hs` is 1: no
+# handshake ends cleanly, so there every alert is the peer's refusal, as _tn_hs_expect_ct has it.
+fn _tn_queued_app(ctx, fd, inbuf, rl, hs): i64 {
+    var plain = inbuf + TLS_RECORD_MAX_CIPHERTEXT + TLS_RECORD_HEADER_LEN;
+    var guard = 0;
+    while (guard < TLS_POST_HANDSHAKE_DRAIN_MAX) {
+        guard = guard + 1;
+        if (rl == 0) { rl = _tn_queued_rec(fd, inbuf); }
+        if (rl == 0) { return TLS_ERR_IO; }
+        var ict = 0;
+        var n = _tn_open_record(ctx, inbuf, rl, plain, TLS_RECORD_MAX_CIPHERTEXT, &ict);
+        rl = 0;
+        if (n == TLS_ERR_ALERT) { return TLS_ERR_ALERT; }
+        if (n < 0) { return TLS_ERR_IO; }
+        if (ict == TLS_CT_ALERT) {
+            if (hs == 1) { return TLS_ERR_ALERT; }
+            if (n == _TN_ALERT_EOF) { return TLS_ERR_IO; }
+        }
+        if (ict == TLS_CT_HANDSHAKE) {
+            if (_tn_post_handshake(ctx, plain, n, 0) < 0) { return TLS_ERR_IO; }
+        }
+    }
+    return TLS_ERR_IO;
+}
+
+# A handshake write that failed with `w`: fail the ctx and return what it failed with — `w`, or TLS_ERR_ALERT when
+# the socket refused the write (TLS_ERR_IO) with the peer's alert already queued on it (_tn_hs_queued_alert).
+# `phase` is the write site's _TN_WR_*. CHANGELOG [6.7.22]
+fn _tn_hs_write_fail(ctx, fd, w, phase): i64 {
+    var e = w;
+    if (w == TLS_ERR_IO) { e = _tn_hs_queued_alert(ctx, fd, phase); }
+    return _tn_ctx_fail(ctx, e);
+}
+
+# What a HANDSHAKE write that failed TLS_ERR_IO reports: TLS_ERR_ALERT when the peer's next record, already queued
+# on `fd` and read without waiting, is its alert, read by `phase` as the handshake's next read would open it:
+#   _TN_WR_CLEAR  a plaintext one: the peer holds no keys yet
+#   _TN_WR_HS     one sealed under the client's handshake keys
+#   _TN_WR_12     a plaintext one, or after the peer's CCS one sealed under the 1.2 keys
+#   _TN_WR_FIN    one sealed under any key the peer may write with once its Finished is out: in 1.3 its handshake
+#                 keys, or its application keys (RFC 8446 §7.1 — a conforming server's), in 1.2 its keys; the
+#                 records that may come before it are passed over (_tn_queued_app)
+# The peer's one CCS may come first where that read takes one. Any level counts: an alert ends a handshake. Once
+# the peer writes under keys a PLAINTEXT alert is never believed — anyone on the path can write one — nor one that
+# does not open: TLS_ERR_IO, as for nothing queued. TLS_ERR_IO always on a custom transport and on an agnos kernel
+# before 1.57.18 (neither can be asked what is queued), and on Windows after a reset, which discards the receive queue.
+# ⛔ 6.7.22 — WHY. A peer that refuses a handshake while we still write it sends its alert and closes, and its
+# kernel resets the connection: the write failed the ctx TLS_ERR_IO with the alert unread, so the refusal read as a
+# dead socket, which a client may retry — _tn_queued_alert's defect, before CONNECTED. CHANGELOG [6.7.22]
+fn _tn_hs_queued_alert(ctx, fd, phase): i64 {
+    var inbuf = _tn_queued_buf(ctx);
+    if (inbuf == 0) { return TLS_ERR_IO; }
+    var rl = _tn_queued_rec(fd, inbuf);
+    if (rl == 0) { return TLS_ERR_IO; }
+    var sealed = 0;
+    if (phase == _TN_WR_HS || phase == _TN_WR_FIN) { sealed = 1; }
+    if ((load8(inbuf) & 0xFF) == TLS_CT_CHANGE_CIPHER_SPEC) {
+        if (phase == _TN_WR_FIN) { return TLS_ERR_IO; }                  # its window closed at the Finished
+        if (_tn_ccs_take(ctx, inbuf, rl) == 0) { return TLS_ERR_IO; }
+        if (phase == _TN_WR_12) { sealed = 1; }
+        rl = _tn_queued_rec(fd, inbuf);
+        if (rl == 0) { return TLS_ERR_IO; }
+    }
+    if (sealed == 0) {
+        if ((load8(inbuf) & 0xFF) == TLS_CT_ALERT) { return TLS_ERR_ALERT; }
+        return TLS_ERR_IO;
+    }
+    var is12 = 0;
+    if (load64(ctx + TLS_CTX_OFF_VERSION) == TLS_VERSION_1_2) { is12 = 1; }
+    if (phase == _TN_WR_FIN && is12 == 1) { return _tn_queued_app(ctx, fd, inbuf, rl, 1); }
+    var plain = inbuf + TLS_RECORD_MAX_CIPHERTEXT + TLS_RECORD_HEADER_LEN;
+    var ct = 0;
+    var n = 0;
+    if (phase == _TN_WR_12) {
+        n = tls_native_12_open(ctx, inbuf, rl, plain, TLS_RECORD_MAX_CIPHERTEXT, &ct);   # no keys yet: refused
+    } elif (load64(ctx + TLS_CTX_OFF_ROLE) == TLS_ROLE_CLIENT) {
+        n = tls_native_client_open_handshake(ctx, inbuf, rl, plain, TLS_RECORD_MAX_CIPHERTEXT, &ct);
+    } else {
+        n = tls_native_server_open_handshake(ctx, inbuf, rl, plain, TLS_RECORD_MAX_CIPHERTEXT, &ct);
+    }
+    if (n >= 0 && ct == TLS_CT_ALERT) { return TLS_ERR_ALERT; }
+    if (phase == _TN_WR_FIN && n == TLS_ERR_DECRYPT) {
+        # Not the server's handshake keys: its application keys, which this client installs after the write.
+        if (tls_native_install_app_keys(ctx) != TLS_OK) { return TLS_ERR_IO; }
+        return _tn_queued_app(ctx, fd, inbuf, rl, 1);
+    }
+    return TLS_ERR_IO;
+}
+
 # Send `len` bytes from `buf` over the connected ctx. Returns bytes
 # written (>=0) or a negative TLS_ERR_*. Partial writes return the
-# actual count; callers must loop on short writes.
+# actual count; callers must loop on short writes. A write the socket refuses is TLS_ERR_ALERT when
+# the peer's alert was already queued (_tn_queued_alert, 6.7.22), else TLS_ERR_IO.
 fn tls_native_write(ctx, buf, len): i64 {
     if (ctx == 0) { return TLS_ERR_INVALID_PARAM; }
     if (load64(ctx + TLS_CTX_OFF_STATE) != TLS_STATE_CONNECTED) { return TLS_ERR_PROTOCOL; }
@@ -1383,6 +1777,7 @@ fn tls_native_write(ctx, buf, len): i64 {
     var rn = tls_native_seal_app(ctx, buf, len, rec, len + 64);
     if (rn < 0) { return rn; }
     var w = _tn_io_write_all(ctx, fd, rec, rn);
+    if (w == TLS_ERR_IO) { w = _tn_queued_alert(ctx, fd); }
     if (w < 0) { return _tn_ctx_fail(ctx, w); }
     return len;
 }

@@ -19,9 +19,10 @@ enum MirshiChild {
     MAX_CHILDREN = 16;          # supervisor process cap — re-closes the ADR 0006 storm vector
     # that flipping spawn#3 to EMULATE reopens (deliberately NOT
     # RLIMIT_NPROC: per-uid + container-hostile, see limits.cyr).
-    CHILD_REC_SIZE = 296;       # 23 x i64 fields + a 32-byte name + 10 cells (v1.7.0 grew it by 3: epoll /
+    CHILD_REC_SIZE = 312;       # 23 x i64 fields + a 32-byte name + 12 cells (v1.7.0 grew it by 3: epoll /
     # timerfd / pipe tables; 1.12.1 by 1: the CM_NOSERIAL cell; 1.13.0 by the
-    # name; 1.13.1 by the cwd length + the exec_redirect#62 set)
+    # name; 1.13.1 by the cwd length + the exec_redirect#62 set; 1.14.0 by the
+    # epoll wait in progress)
     # --- v1.6.0 signalfd#18 constants ---
     SIGFD_BASE = 0x20000000;    # emulated signalfd id = SIGFD_BASE + slot. Bit 29 — deliberately NOT
     # bit 30 (AGNOS_SOCK_TAG = 0x40000000): the agnos userland's sys_read/
@@ -68,6 +69,9 @@ enum MirshiChild {
     C_CWD_LEN = 216;           # 1.13.1: the working directory's length; 0 = "/" (the string is _child_cwd_ptr's)
     C_REDIR_N = 224;           # 1.13.1: exec_redirect#62 pairs armed for this process's next #37 / #43 child
     C_REDIR = 232;             # ...REDIR_MAX x {i64 src, i64 dst}, in arm order (64 B)
+    C_EPW_DL = 296;            # 1.14.0: the timed epoll_wait#21 the child is held in — 0 none, -1 one without a time
+    # limit, > 0 its absolute deadline (CLOCK_MONOTONIC, µs)
+    C_EPW_SIG = 304;           # 1.14.0: the signals kill#16 posted since that wait began (`1<<sig`)
     REDIR_MAX = 4;             # the kernel's SPAWN_REDIR_MAX
     REDIR_OP_ADD = 1;          # #62 a1 = src | op << 8: op 1 adds a pair (or re-points an armed src)
     REDIR_OP_CLEAR = 2;        # op 2 (a1 exactly 0x200) empties the set
@@ -99,7 +103,15 @@ enum MirshiChild {
     PIPE_BASE = 0x04000000;      # bit 26: RESERVED for a watchable-pipe promotion (unused in the MVP)
     MIN_EMU_BASE = 0x04000000;   # = PIPE_BASE — the low guard: fd >= this is a mirshi emulated id
     EPOLL_SLOTS = 4;             # per-child epoll instances (a server rarely needs > 1-2)
-    EPOLL_SLOT_SIZE = 72;        # {i64 in_use (-1=FREE); 8 x i64 watched_id (-1=empty)} — the 8-watch list
+    EPOLL_WATCH_MAX = 128;       # 1.14.0: the kernel's EP_WATCH_MAX (agnos 1.57.17; 8 before) — also the most
+    # records one epoll_wait#21 returns
+    EPOLL_SLOT_SIZE = 2056;      # {i64 count (-1=FREE); EPOLL_WATCH_MAX x {i64 target; i64 ev}} — see _ep_list_*
+    EP_REC_SIZE = 12;            # one event record: {u32 mask; u64 target}
+    EP_TCP = 0x10000;            # an epoll target that is no fd: EP_TCP | a TCP conn / listener id 0..7
+    EP_EV_SET = 0x40000000;      # marks an op-3 entry's `ev` (the kernel's marker); ev 0 is an op-1 entry
+    EPOLLRDHUP = 0x2000;         # the peer has sent its FIN (Linux's value; the stdlib's enum stops at HUP)
+    EPW_TMO_MAX_MS = 0x7FFFFFFF; # epoll_wait#21's longest timeout (~24.8 days), as the kernel clamps it
+    EP_NOINTR = 0x40000;         # 1 << 18: SIGCONT never ends a wait
     TIMERFD_SLOTS = 8;           # per-child timerfd instances
     TIMERFD_SLOT_SIZE = 32;      # {i64 flags (-1=FREE); i64 deadline_ms; i64 interval_ms; i64 armed}
     TIMERFD_SEC_CAP = 1000000000;# timerfd_settime seconds ceiling (~31.7 yr) — bounds untrusted child
@@ -146,13 +158,25 @@ fn _child_set_name(rec, path): i64 {
     return 0;
 }
 
+# 1 while record `b`'s process is held in a timed epoll_wait#21 (1.14.0): stopped at the call, its registers as it
+# made it, until the loop answers it (intercept.cyr _epw_pass). It counts as RUNNING, because it needs no other
+# process to go on. A process killed in a wait leaves STRAT_HELD behind, so the state is asked first. Not the same as
+# C_EPW_DL, which also stands while the process is on its way to make the call again. Pure.
+fn _epw_waiting(b): i64 {
+    if (load64(b + C_STATE) != CS_RUNNING) { return 0; }
+    if (load64(b + C_STRAT) != STRAT_HELD) { return 0; }
+    return 1;
+}
+
 # proclist#99's `state` for record `b` (1.13.0): 2 for the caller, 1 for another live process, 6 for one
-# parked in waitpid#4 / execwait#37, 7 for an exited, unreaped one; 0 for a FREE slot (not listed). Pure.
+# parked in waitpid#4 / execwait#37 or in a timed epoll_wait#21, 7 for an exited, unreaped one; 0 for a FREE
+# slot (not listed). Pure.
 fn _child_pl_state(b, caller): i64 {
     var st = load64(b + C_STATE);
     if (st == CS_FREE) { return 0; }
     if (b == caller) { return PL_STATE_RUNNING; }
     if (st == CS_BLOCKED) { return PL_STATE_BLOCKED; }
+    if (_epw_waiting(b) == 1) { return PL_STATE_BLOCKED; }             # 1.14.0
     if (st == CS_EXITED) { return PL_STATE_ZOMBIE; }
     return PL_STATE_READY;
 }
@@ -379,6 +403,137 @@ fn _timer_ticks(now, deadline, interval): i64 {
     return 1 + (now - deadline) / interval;
 }
 
+# --- 1.14.0: the epoll watch list, in the form agnos 1.57.17 gave it (ep_ctl_set / ep_scan / ep_wait in the
+#     kernel's syscall.cyr). An instance slot is a count (-1 = the slot is FREE) and that many 16-byte entries
+#     {i64 target; i64 ev}, always compact:
+#       target  one of mirshi's emulated signalfd / timerfd ids, a real fd 0..31 (op 1 only: never ready), or
+#               EP_TCP | a conn or listener id 0..7
+#       ev      0 = an op-1 entry: input only, reported as mask 1 · EP_EV_SET | the EPOLLIN / EPOLLOUT /
+#               EPOLLRDHUP interest of an op-3 entry (EPOLLERR and EPOLLHUP are always reported)
+#     All pure over a slot. ---
+
+# The conn / listener id 0..7 an EP_TCP target names, or -1 when `target` is not one (an exact range: no
+# other bit may be set).
+fn _ep_tcp_id(target): i64 {
+    if (target < EP_TCP) { return 0 - 1; }
+    if (target > EP_TCP + 7) { return 0 - 1; }
+    return target - EP_TCP;
+}
+
+# 1 when op 1 may take `target`: the kernel's bound is a fd of its 32-entry table, whatever it is. mirshi's
+# emulated event fds are ids of their own past that table, so an id inside its kind's slots counts too. A
+# socket-tagged id (bit 30) does not: it is the cyrius stdlib's own handle, and the kernel refuses it.
+fn _ep_add_ok(target): i64 {
+    if (target < 0) { return 0; }
+    if (target < 32) { return 1; }
+    var k = _emu_classify(target);
+    if (k == KIND_SIGFD) { if (target < SIGFD_BASE + SIGNALFD_SLOTS) { return 1; } }
+    if (k == KIND_TIMERFD) { if (target < TIMERFD_BASE + TIMERFD_SLOTS) { return 1; } }
+    if (k == KIND_EPOLL) { if (target < EPOLL_BASE + EPOLL_SLOTS) { return 1; } }
+    return 0;
+}
+
+fn _ep_count(b): i64 { return load64(b); }
+fn _ep_target(b, i): i64 { return load64(b + 8 + i * 16); }
+fn _ep_ev(b, i): i64 { return load64(b + 8 + i * 16 + 8); }
+
+fn _ep_append(b, target, ev): i64 {
+    var n = load64(b);
+    if (n >= EPOLL_WATCH_MAX) { return 0 - 1; }
+    store64(b + 8 + n * 16, target);
+    store64(b + 8 + n * 16 + 8, ev);
+    store64(b, n + 1);
+    return 0;
+}
+
+# op 1: watch `target` for input -> 0, or -1 when the list is full. A target op 1 already watches is 0 and
+# takes no second entry (mirshi's own rule since 1.7.0: the kernel keeps both and reports the fd twice).
+fn _ep_list_add(b, target): i64 {
+    var n = load64(b);
+    var i = 0;
+    while (i < n) {
+        if (_ep_target(b, i) == target) { if (_ep_ev(b, i) == 0) { return 0; } }
+        i = i + 1;
+    }
+    return _ep_append(b, target, 0);
+}
+
+# op 3: one entry per target. Drops every entry that names `target`, op-1 ones included; then `events` 0 is a
+# delete (0, or -1 when nothing named it), and any other value appends the target with its EPOLLIN / EPOLLOUT /
+# EPOLLRDHUP bits (0, or -1 when the list is full).
+fn _ep_list_set(b, target, events): i64 {
+    var n = load64(b);
+    var i = 0;
+    var j = 0;
+    while (i < n) {
+        if (_ep_target(b, i) != target) {
+            store64(b + 8 + j * 16, _ep_target(b, i));
+            store64(b + 8 + j * 16 + 8, _ep_ev(b, i));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    store64(b, j);
+    if (events == 0) {
+        if (j == n) { return 0 - 1; }
+        return 0;
+    }
+    return _ep_append(b, target, EP_EV_SET | (events & (EPOLLIN | EPOLLOUT | EPOLLRDHUP)));
+}
+
+# The mask an entry with interest `ev` reports when its target's state is `ready`; 0 = no record.
+fn _ep_report(ready, ev): i64 {
+    if (ev == 0) { return ready & EPOLLIN; }
+    return (ready & ev & (EPOLLIN | EPOLLOUT | EPOLLRDHUP)) | (ready & (EPOLLERR | EPOLLHUP));
+}
+
+# A TCP socket's state as the kernel reports it (tcp_ep_events), from the host's poll bits: a dead conn (reset,
+# refused, given up) is IN | ERR | HUP whatever else poll says, and a peer that has closed is IN | RDHUP, with
+# OUT while there is room to send. The poll and epoll bits have the same values.
+fn _ep_sock_ready(revents): i64 {
+    if ((revents & (EPOLLERR | EPOLLHUP)) != 0) { return EPOLLIN | EPOLLERR | EPOLLHUP; }
+    var r = revents & (EPOLLIN | EPOLLOUT);
+    if ((revents & EPOLLRDHUP) != 0) { r = r | EPOLLIN | EPOLLRDHUP; }
+    return r;
+}
+
+# --- epoll_wait#21's third argument and its wait (1.14.0, the kernel's arm + ep_wait). Pure. ---
+
+# The number of records `max` asks for, at most EPOLL_WATCH_MAX, or -1 when the kernel refuses it: a negative
+# value, a bit above 32, or a timed wait with room for no record. Bit 32 (EPW_TIMED) says a4 is a timeout.
+fn _epw_max(max): i64 {
+    var n = max & 0xFFFFFFFF;
+    var hi = max >> 32;                                                # logical: a negative max has bits above 32
+    if (hi > 1) { return 0 - 1; }
+    if (hi == 1) { if (n == 0) { return 0 - 1; } }
+    if (n > EPOLL_WATCH_MAX) { return EPOLL_WATCH_MAX; }
+    return n;
+}
+
+# The C_EPW_DL of a wait that begins at `now` (µs) with `tmo` ms: 0 = a poll, -1 = no limit (tmo < 0), else the
+# first microsecond at which `tmo` ms have passed for certain — `now` is rounded down, so one is added.
+fn _epw_deadline(now, tmo): i64 {
+    if (tmo == 0) { return 0; }
+    if (tmo < 0) { return 0 - 1; }
+    if (tmo > EPW_TMO_MAX_MS) { tmo = EPW_TMO_MAX_MS; }
+    return now + tmo * 1000 + 1;
+}
+
+# What a wait that found nothing ready does at `now`: -4 when a signal posted since it began is neither blocked
+# nor SIGCONT, 0 when its deadline has passed, 1 to go on waiting.
+fn _epw_verdict(posted, blocked, dl, now): i64 {
+    if ((_sig_deliverable(posted, blocked) & (0 - EP_NOINTR - 1)) != 0) { return 0 - 4; }
+    if (dl > 0) { if (now >= dl) { return 0; } }
+    return 1;
+}
+
+# The earlier of the time `t` and `other` (µs), where a negative `other` is no time at all.
+fn _epw_sooner(t, other): i64 {
+    if (other < 0) { return t; }
+    if (other < t) { return other; }
+    return t;
+}
+
 # The record table + the monotonic agnos-pid coiner. Lazy-alloc-once.
 var _children = 0;
 var _next_agnos_pid = 1;        # 0 reserved (getppid=0 stays distinct); root child = 1
@@ -469,6 +624,8 @@ fn _child_alloc(hpid, parent_apid): i64 {
             while (nz < 32) { store64(b + C_NAME + nz, 0); nz = nz + 8; }   # 1.13.0: no name until one is set
             store64(b + C_CWD_LEN, 0);          # 1.13.1: "/" until the creator's cwd is copied in
             store64(b + C_REDIR_N, 0);          # 1.13.1: no redirects armed
+            store64(b + C_EPW_DL, 0);           # 1.14.0: in no epoll wait (the last holder may have died in one)
+            store64(b + C_EPW_SIG, 0);
             return b;
         }
         i = i + 1;

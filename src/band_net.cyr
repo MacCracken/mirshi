@@ -27,8 +27,10 @@ enum MirshiNetSys {
     SLOT_CONN = 1;
     SLOT_LISTEN = 2;
     SLOT_UDP = 3;                # a bound UDP socket (udp_bind#51); its `parent` field holds the bound port
+    SLOT_CONNECTING = 4;         # 1.14.0: a non-blocking sock_connect#47 whose outcome has not been seen yet;
+    # `parent` holds the address it dials, as sock_peer#106 packs it
     SOCK_DGRAM = 2;
-    CONNECT_TIMEOUT_S = 8;       # bound the supervisor connect to agnos's ~8s budget (never indefinite)
+    CONNECT_TIMEOUT_S = 8;       # sock_send#48's wait for send space (never indefinite)
     HOST_READ = 0;               # Linux read(2) — read the netns config files (/proc, /etc/resolv.conf)
     SO_REUSEADDR = 2;
     LISTEN_BACKLOG = 128;
@@ -39,18 +41,16 @@ enum MirshiNetSys {
     ICMP_HDR_LEN = 8;            # sizeof(struct icmphdr) — the minimum a ping socket will send
     ICMP_TIMEOUT_MS = 3000;      # icmp_echo#55's echo-reply wait: the kernel's ~3 s budget (#100's default)
     POLLIN = 1;                  # ppoll event: the echo reply is readable
-    POLLERR = 8;                 # v1.7.0 epoll_wait: a socket error also counts as "ready"
-    POLLHUP = 16;                # v1.7.0 epoll_wait: peer hangup also counts as "ready"
     EPOLL_YIELD_NS = 1000000;    # v1.7.0 epoll_wait bounded-yield quantum (1 ms, the pause#14 quantum)
 }
 
 # The conn_id/listener_id(0..7) slot table. Each 24-byte slot is {i64 fd; i64 kind; i64 parent}:
-# fd = host fd or -1; kind = SLOT_FREE / SLOT_CONN / SLOT_LISTEN / SLOT_UDP; `parent` is the slot's
-# extra datum — for an accepted conn it is the listen slot it came from (so closing a listener reaps
-# its children); for a SLOT_UDP it is the bound port (so udp_send#52 can find the socket by its
-# source port); else -1. The child only ever sees the slot INDEX (the opaque agnos conn_id /
-# listen_id), never a host fd. ONE unified 0..7 space (mirroring the agnos kernel's, so
-# sock_close#50(id) is unambiguous whether id is a conn or a listen).
+# fd = host fd or -1; kind = SLOT_FREE / SLOT_CONN / SLOT_LISTEN / SLOT_UDP / SLOT_CONNECTING; `parent` is
+# the slot's extra datum — for an accepted conn it is the listen slot it came from (so closing a listener
+# reaps its children); for a SLOT_UDP it is the bound port (so udp_send#52 can find the socket by its
+# source port); for a SLOT_CONNECTING the address it dials; else -1. The child only ever sees the slot
+# INDEX (the opaque agnos conn_id / listen_id), never a host fd. ONE unified 0..7 space (mirroring the
+# agnos kernel's, so sock_close#50(id) is unambiguous whether id is a conn or a listen).
 #
 # v1.5.0 BITE 3: the table is PER-CHILD — it lives in the child's record (C_NET_TBL), lazily
 # alloc'd on first net use. `_cur_rec` is the record of the child whose syscall is currently being
@@ -163,9 +163,13 @@ fn _net_emu(pid, regs, ret): i64 {
     return STRAT_EMULATE_DONE;
 }
 
-# sock_connect#47(dst_ip, dst_port, src_port) -> conn_id 0..7 / -1. Egress-checked, then the
-# supervisor does socket()+non-blocking connect()+bounded ppoll(POLLOUT)+SO_ERROR, and records
-# the fd in a free slot. src_port is ignored in v1 (ephemeral). dst_ip is the agnos kernel-ip4 form.
+# sock_connect#47(dst_ip, dst_port, src_port[, timeout_ms = a4 under SC_TIMED]) -> conn_id 0..7 / -1.
+# Egress-checked, then the supervisor does socket()+non-blocking connect()+bounded ppoll(POLLOUT)+SO_ERROR,
+# and records the fd in a free slot. The source port itself is ignored (always ephemeral). dst_ip is the agnos
+# kernel-ip4 form. 1.14.0: the wait is the caller's when bit 32 of src_port says so (sc_wait_ms). With a wait
+# of 0 the id comes back at once, as the kernel's does: the epoll_wait#21 on EP_TCP | id that follows reports
+# EPOLLOUT for a connection and ERR | HUP for a refusal. (Linux's non-blocking connect() never answers a
+# refusal itself: what it does answer, an unreachable network say, is -1 here.)
 fn _net_connect(pid, regs): i64 {
     var dst_ip = decode_arg(regs, 0);
     var dst_port = decode_arg(regs, 1);
@@ -180,14 +184,22 @@ fn _net_connect(pid, regs): i64 {
     if (fd < 0) { return _net_emu(pid, regs, 0 - 1); }
     var sb = _net_scratch_buf();
     build_sockaddr_in(sb, dst_ip, dst_port);
+    var wait_ms = sc_wait_ms(decode_arg(regs, 2), decode_arg(regs, 3));
     var r = syscall(SYS_CONNECT, fd, sb, SOCKADDR_IN_SIZE);
     if (r != 0) {
         if (r != (0 - EINPROGRESS)) { syscall(HOST_CLOSE, fd); return _net_emu(pid, regs, 0 - 1); }
+        if (wait_ms == 0) {
+            var nb = _net_tbl() + slot * NET_SLOT_SIZE;
+            store64(nb + 0, fd);
+            store64(nb + 8, SLOT_CONNECTING);
+            store64(nb + 16, ((dst_ip & 0xFFFFFFFF) << 16) | dst_port);
+            return _net_emu(pid, regs, slot);
+        }
         store32(sb + 16, fd);                     # pollfd.fd
         store16(sb + 20, POLLOUT);                # pollfd.events (offset 4)
         store16(sb + 22, 0);                      # pollfd.revents (offset 6)
-        store64(sb + 24, CONNECT_TIMEOUT_S);      # timespec.tv_sec
-        store64(sb + 32, 0);                      # timespec.tv_nsec
+        store64(sb + 24, wait_ms / 1000);         # timespec.tv_sec
+        store64(sb + 32, (wait_ms % 1000) * 1000000);   # timespec.tv_nsec
         var pr = syscall(SYS_PPOLL, sb + 16, 1, sb + 24, 0, 0);
         if (pr <= 0) { syscall(HOST_CLOSE, fd); return _net_emu(pid, regs, 0 - 1); }   # timeout / error
         store32(sb + 40, 0);                      # SO_ERROR optval
@@ -249,25 +261,48 @@ fn _net_io_buf(): i64 {
     return _net_io;
 }
 
+# 1 while conn `cid` is a non-blocking connect still on its way, else 0 (any other slot, any other id). It
+# looks at the socket (no wait), and once the handshake has ended — either way — the slot is an ordinary
+# SLOT_CONN: a refused one then answers its calls with the socket's own errors. (1.14.0)
+fn _net_connecting(cid): i64 {
+    if (cid < 0) { return 0; }
+    if (cid >= NET_SLOTS) { return 0; }
+    var b = _net_tbl() + cid * NET_SLOT_SIZE;
+    if (load64(b + 8) != SLOT_CONNECTING) { return 0; }
+    var sb = _net_scratch_buf();
+    store32(sb + 16, load64(b + 0));              # pollfd.fd
+    store16(sb + 20, POLLOUT);                    # pollfd.events: writable, or an error, ends the handshake
+    store16(sb + 22, 0);                          # pollfd.revents
+    store64(sb + 24, 0);
+    store64(sb + 32, 0);
+    syscall(SYS_PPOLL, sb + 16, 1, sb + 24, 0, 0);
+    if (load16(sb + 22) == 0) { return 1; }
+    store64(b + 8, SLOT_CONN);
+    store64(b + 16, 0 - 1);                       # no listener parent
+    return 0;
+}
+
 # conn_id -> host fd, but ONLY for a live client/accepted connection (SLOT_CONN). -1 if the id
-# is out of range, free, or a LISTEN slot (you cannot send/recv on a listener). Blocks a hostile
-# or stale id and a send/recv aimed at a listen slot.
+# is out of range, free, still connecting, or a LISTEN slot (you cannot send/recv on a listener).
+# Blocks a hostile or stale id and a send/recv aimed at a listen slot.
 fn _net_fd_conn(cid): i64 {
     if (cid < 0) { return 0 - 1; }
     if (cid >= NET_SLOTS) { return 0 - 1; }
+    if (_net_connecting(cid) == 1) { return 0 - 1; }
     var b = _net_tbl() + cid * NET_SLOT_SIZE;
     if (load64(b + 8) != SLOT_CONN) { return 0 - 1; }
     return load64(b + 0);
 }
 
-# conn_id/listen_id -> host fd for POLLING (v1.7.0 epoll_wait). Unlike _net_fd_conn this ACCEPTS any LIVE
-# slot (CONN / LISTEN / UDP) — a listener is POLLIN-readable on an incoming connection, which is exactly
-# what a server epolls for. -1 if out of range or FREE (the stale-slot-reuse guard at wait time).
+# TCP conn / listener id -> host fd for POLLING (epoll). Unlike _net_fd_conn this also accepts a listener,
+# which is readable when a connection is waiting, and a connect still on its way. -1 if out of range, FREE, or a
+# UDP socket: the kernel's UDP ids are a table of their own, which an EP_TCP target does not name.
 fn _net_fd_pollable(cid): i64 {
     if (cid < 0) { return 0 - 1; }
     if (cid >= NET_SLOTS) { return 0 - 1; }
     var b = _net_tbl() + cid * NET_SLOT_SIZE;
     if (load64(b + 8) == SLOT_FREE) { return 0 - 1; }
+    if (load64(b + 8) == SLOT_UDP) { return 0 - 1; }
     return load64(b + 0);
 }
 
@@ -346,6 +381,7 @@ fn _net_send_dl(pid, regs): i64 {
 # net_recv_to_agnos). Non-blocking recv (MSG_DONTWAIT) into a supervisor page, map the return, then
 # pvm_write the received bytes into the child buffer. A short pvm_write (bad child ptr) -> -1.
 fn _net_recv(pid, regs): i64 {
+    if (_net_connecting(decode_arg(regs, 0)) == 1) { return _net_emu(pid, regs, 0); }   # 1.14.0: no bytes yet
     var fd = _net_fd_conn(decode_arg(regs, 0));
     if (fd < 0) { return _net_emu(pid, regs, 0 - 1); }
     var child_buf = decode_arg(regs, 1);
@@ -550,6 +586,15 @@ fn _mono_ms(): i64 {
     return ms_from_timespec(load64(ts), load64(ts + 8));
 }
 
+# The same clock in µs, for a deadline that must not come early (the timed epoll_wait#21, 1.14.0).
+fn _mono_us(): i64 {
+    var ts = _emu_ts_buf();
+    store64(ts, 0);
+    store64(ts + 8, 0);
+    syscall(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, ts);
+    return us_from_timespec(load64(ts), load64(ts + 8));
+}
+
 # icmp_echo#55(dst_ip) -> RTT in ms (>=0; a sub-ms reply reads 0) / -1 (timeout / host down / no
 # permission). A PURE supervisor op — icmp_echo carries no child buffer, so no process_vm. Egress
 # is checked first (default-deny), then the supervisor opens an UNPRIVILEGED ping socket
@@ -598,8 +643,11 @@ fn _net_icmp_t(pid, regs, ms): i64 {
 # sock_peer#106(conn_id) -> (peer_ip << 16) | peer_port / -1 (1.13.0). The remote end of a connection the
 # caller owns — its own table's SLOT_CONN, so a listener, a UDP socket, a free slot and a stranger's id are
 # all -1, as the kernel's tcp_auth + tcp_peer_own answer. ip in the kernel-ip4 form, port in host order
-# (the _net_udp_recv conversion); a live peer is always >= 0x10000.
+# (the _net_udp_recv conversion); a live peer is always >= 0x10000. A connect still on its way answers the
+# address it dials, as the kernel does (1.14.0: Linux getpeername has none yet).
 fn _net_sock_peer(pid, regs): i64 {
+    var cid = decode_arg(regs, 0);
+    if (_net_connecting(cid) == 1) { return _net_emu(pid, regs, load64(_net_tbl() + cid * NET_SLOT_SIZE + 16)); }
     var fd = _net_fd_conn(decode_arg(regs, 0));
     if (fd < 0) { return _net_emu(pid, regs, 0 - 1); }
     var sb = _net_scratch_buf();

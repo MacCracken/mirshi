@@ -639,8 +639,8 @@ fn main() {
     assert_eq(TIMERFD_BASE > EPOLL_BASE, 1, "ladder: TIMERFD > EPOLL");
     assert_eq(EPOLL_BASE > PIPE_BASE, 1, "ladder: EPOLL > PIPE");
     assert_eq(MIN_EMU_BASE, PIPE_BASE, "MIN_EMU_BASE is the low guard (= PIPE_BASE)");
-    # slot shapes: an epoll slot is {in_use; 8 x watched} = 9 x i64; a timerfd slot is 4 x i64.
-    assert_eq(EPOLL_SLOT_SIZE, 72, "epoll slot = in_use + 8 watches = 9 x i64");
+    # slot shapes: an epoll slot is {count; 128 x {target; ev}}; a timerfd slot is 4 x i64.
+    assert_eq(EPOLL_SLOT_SIZE, 8 + 128 * 16, "epoll slot = a count + 128 x 16-byte entries (agnos 1.57.17: EP_WATCH_MAX)");
     assert_eq(TIMERFD_SLOT_SIZE, 32, "timerfd slot = flags/deadline/interval/armed = 4 x i64");
     # a signalfd slot is {watched; state}: the state is its own cell, never the caller's flags (1.12.2)
     assert_eq(SIGFD_SLOT_SIZE, 16, "signalfd slot = watched + state = 2 x i64");
@@ -723,7 +723,9 @@ fn main() {
     assert_eq(C_CON_NOSER + 8, C_NAME, "the name follows C_CON_NOSER (1.13.0)");
     assert_eq(C_NAME + 32, C_CWD_LEN, "the cwd length follows the 32-byte name (1.13.1)");
     assert_eq(C_REDIR_N + 8, C_REDIR, "the redirect pairs follow their count");
-    assert_eq(C_REDIR + REDIR_MAX * 16, CHILD_REC_SIZE, "the redirect pairs are the record's last field");
+    assert_eq(C_REDIR + REDIR_MAX * 16, C_EPW_DL, "the epoll wait's deadline follows the redirect pairs (1.14.0)");
+    assert_eq(C_EPW_DL + 8, C_EPW_SIG, "...then the signals posted since");
+    assert_eq(C_EPW_SIG + 8, CHILD_REC_SIZE, "...which are the record's last field");
     _child_reset();
     var cmt = _child_tbl();
     store64(cmt + C_CON_NOSER, 1);                  # a stale cell in a FREE slot
@@ -931,6 +933,163 @@ fn main() {
     assert_eq(send_dl_wait_us(8000000), 8000000, "exactly the window");
     assert_eq(send_dl_wait_us(8000001), 8000000, "past the window -> the window");
     assert_eq(send_dl_wait_us(0x7FFFFFFFFFFFFFFF), 8000000, "i64 max -> the window");
+
+    # --- 1.14.0: epoll in the agnos 1.57.17 form. Expected values are the kernel's numbers (syscall.cyr
+    #     ep_ctl_set / ep_scan / ep_wait, net_tcp.cyr tcp_ep_events), written out here, not mirshi's names.
+    test_group("epoll-targets");
+    assert_eq(EP_TCP, 0x10000, "EP_TCP = 0x10000");
+    assert_eq(EPOLLRDHUP, 0x2000, "EPOLLRDHUP = 0x2000");
+    assert_eq(EPOLL_WATCH_MAX, 128, "128 watches per instance, 128 records per call");
+    assert_eq(_ep_tcp_id(0x10000), 0, "EP_TCP | 0 -> conn 0");
+    assert_eq(_ep_tcp_id(0x10007), 7, "EP_TCP | 7 -> conn 7");
+    assert_eq(_ep_tcp_id(0x10008), 0 - 1, "EP_TCP | 8 names nothing");
+    assert_eq(_ep_tcp_id(0xFFFF), 0 - 1, "below EP_TCP names nothing");
+    assert_eq(_ep_tcp_id(0x110003), 0 - 1, "a stray high bit names nothing");
+    assert_eq(_ep_tcp_id(3), 0 - 1, "a plain fd is no conn");
+    assert_eq(_ep_tcp_id(0x40000003), 0 - 1, "a socket-tagged id is no conn");
+    assert_eq(_ep_add_ok(0), 1, "op 1 takes fd 0");
+    assert_eq(_ep_add_ok(31), 1, "op 1 takes fd 31, the table's last");
+    assert_eq(_ep_add_ok(32), 0, "op 1 refuses fd 32");
+    assert_eq(_ep_add_ok(0 - 1), 0, "op 1 refuses a negative fd");
+    assert_eq(_ep_add_ok(0x10003), 0, "op 1 refuses EP_TCP | id (op 3 names those)");
+    assert_eq(_ep_add_ok(0x40000003), 0, "op 1 refuses a socket-tagged id, as the kernel does");
+    assert_eq(_ep_add_ok(SIGFD_BASE), 1, "op 1 takes an emulated signalfd");
+    assert_eq(_ep_add_ok(SIGFD_BASE + SIGNALFD_SLOTS - 1), 1, "...the last one");
+    assert_eq(_ep_add_ok(SIGFD_BASE + SIGNALFD_SLOTS), 0, "...and none past it");
+    assert_eq(_ep_add_ok(TIMERFD_BASE + TIMERFD_SLOTS - 1), 1, "op 1 takes an emulated timerfd");
+    assert_eq(_ep_add_ok(TIMERFD_BASE + TIMERFD_SLOTS), 0, "...and none past the last");
+    assert_eq(_ep_add_ok(EPOLL_BASE + EPOLL_SLOTS - 1), 1, "op 1 takes an epoll instance (never ready)");
+    assert_eq(_ep_add_ok(EPOLL_BASE + EPOLL_SLOTS), 0, "...and none past the last");
+    assert_eq(_ep_add_ok(PIPE_BASE), 0, "the reserved pipe band has no ids");
+
+    test_group("epoll-list");
+    var wl = alloc(EPOLL_SLOT_SIZE);
+    store64(wl, 0);
+    assert_eq(_ep_list_set(wl, 0x10002, 0), 0 - 1, "a delete with nothing to delete is -1");
+    assert_eq(_ep_list_add(wl, 5), 0, "op 1 watches fd 5");
+    assert_eq(_ep_list_add(wl, 5), 0, "op 1 again is 0");
+    assert_eq(_ep_count(wl), 1, "...and takes no second entry");
+    assert_eq(_ep_ev(wl, 0), 0, "an op-1 entry has ev 0");
+    assert_eq(_ep_list_set(wl, 0x10002, 4), 0, "op 3 watches conn 2 for output");
+    assert_eq(_ep_count(wl), 2, "...as a second entry");
+    assert_eq(_ep_target(wl, 1), 0x10002, "...named as it was given");
+    assert_eq(_ep_ev(wl, 1), 0x40000004, "...marked, with its interest");
+    assert_eq(_ep_list_set(wl, 0x10002, 0x2001), 0, "op 3 again replaces the interest");
+    assert_eq(_ep_count(wl), 2, "...in one entry per target");
+    assert_eq(_ep_ev(wl, 1), 0x40002001, "...IN | RDHUP now");
+    assert_eq(_ep_list_set(wl, 0x10002, 0xFFFF), 0, "bits that are no interest are taken and dropped");
+    assert_eq(_ep_ev(wl, 1), 0x40002005, "...leaving IN | OUT | RDHUP");
+    assert_eq(_ep_list_set(wl, 0x10002, 8), 0, "an interest of ERR alone is a watch, not a delete");
+    assert_eq(_ep_ev(wl, 1), 0x40000000, "...for errors only");
+    assert_eq(_ep_list_add(wl, 0x10002), 0, "op 1 beside an op-3 entry is an entry of its own");
+    assert_eq(_ep_count(wl), 3, "...so its input is not lost");
+    assert_eq(_ep_list_set(wl, 0x10002, 1), 0, "op 3 replaces both");
+    assert_eq(_ep_count(wl), 2, "...with one");
+    assert_eq(_ep_list_add(wl, 6), 0, "fd 6 behind them");
+    assert_eq(_ep_list_set(wl, 0x10002, 0), 0, "op 3 with 0 events deletes");
+    assert_eq(_ep_count(wl), 2, "...that entry alone");
+    assert_eq(_ep_target(wl, 0), 5, "...the first stays");
+    assert_eq(_ep_target(wl, 1), 6, "...the last closes the gap");
+    assert_eq(_ep_ev(wl, 1), 0, "...with its own ev");
+    store64(wl, 0);
+    var wk = 0;
+    var wok = 1;
+    while (wk < 128) { if (_ep_list_add(wl, 1000 + wk) != 0) { wok = 0; } wk = wk + 1; }
+    assert_eq(wok, 1, "128 targets fit");
+    assert_eq(_ep_list_add(wl, 5000), 0 - 1, "the 129th by op 1 is -1");
+    assert_eq(_ep_list_set(wl, 5000, 1), 0 - 1, "the 129th by op 3 is -1");
+    assert_eq(_ep_count(wl), 128, "...and the list is as it was");
+    assert_eq(_ep_list_set(wl, 1127, 4), 0, "a full list still replaces one of its own");
+    assert_eq(_ep_target(wl, 127), 1127, "...which moves to the end");
+    assert_eq(_ep_list_set(wl, 1000, 0), 0, "...and still deletes");
+    assert_eq(_ep_count(wl), 127, "...down to 127");
+
+    test_group("epoll-report");
+    assert_eq(_ep_report(1, 0), 1, "an op-1 entry reports input as mask 1");
+    assert_eq(_ep_report(0x2001, 0), 1, "...and only that");
+    assert_eq(_ep_report(25, 0), 1, "...on a dead conn too (IN | ERR | HUP)");
+    assert_eq(_ep_report(4, 0), 0, "...and nothing for output");
+    assert_eq(_ep_report(5, 0x40000001), 1, "an IN interest does not report OUT");
+    assert_eq(_ep_report(5, 0x40000004), 4, "an OUT interest does not report IN");
+    assert_eq(_ep_report(5, 0x40000005), 5, "both");
+    assert_eq(_ep_report(0x2005, 0x40002000), 0x2000, "RDHUP alone");
+    assert_eq(_ep_report(25, 0x40000004), 24, "ERR | HUP are reported whatever the interest");
+    assert_eq(_ep_report(25, 0x40000000), 24, "...even an empty one");
+    assert_eq(_ep_report(0, 0x40002005), 0, "nothing ready, nothing reported");
+    # a socket's poll bits (Linux: IN 1, OUT 4, ERR 8, HUP 16, RDHUP 0x2000) -> tcp_ep_events' answer
+    assert_eq(_ep_sock_ready(0), 0, "a connect on its way: nothing");
+    assert_eq(_ep_sock_ready(4), 4, "connected: OUT");
+    assert_eq(_ep_sock_ready(5), 5, "bytes queued: IN | OUT");
+    assert_eq(_ep_sock_ready(0x2005), 0x2005, "the peer closed: IN | OUT | RDHUP");
+    assert_eq(_ep_sock_ready(0x2000), 0x2001, "RDHUP is readable (the bytes, then EOF)");
+    assert_eq(_ep_sock_ready(0x201D), 25, "reset or refused: IN | ERR | HUP and no OUT");
+    assert_eq(_ep_sock_ready(16), 25, "HUP alone is a dead conn");
+    assert_eq(_ep_sock_ready(8), 25, "ERR alone is a dead conn");
+
+    test_group("epoll-wait");
+    assert_eq(_epw_max(0 - 1), 0 - 1, "max < 0 is refused");
+    assert_eq(_epw_max(0), 0, "an untimed 0 is a poll with room for nothing");
+    assert_eq(_epw_max(1), 1, "max 1");
+    assert_eq(_epw_max(128), 128, "max 128");
+    assert_eq(_epw_max(129), 128, "more is 128");
+    assert_eq(_epw_max(0x100000001), 1, "EPW_TIMED | 1");
+    assert_eq(_epw_max(0x100000000), 0 - 1, "a timed wait needs room for one record");
+    assert_eq(_epw_max(0x200000001), 0 - 1, "a reserved bit is refused");
+    assert_eq(_epw_max(0x300000001), 0 - 1, "...beside EPW_TIMED too");
+    assert_eq(_epw_max(0x1FFFFFFFF), 128, "a timed max is clamped alike");
+    assert_eq(_epw_deadline(5000, 0), 0, "0 ms: no wait");
+    assert_eq(_epw_deadline(5000, 0 - 1), 0 - 1, "< 0: no limit");
+    assert_eq(_epw_deadline(5000, 3), 8001, "3 ms from 5000 us, never early");
+    assert_eq(_epw_deadline(0, 0x7FFFFFFFFFFFFFFF), 2147483647001, "the longest is 0x7FFFFFFF ms");
+    assert_eq(_epw_verdict(0, 0, 100, 99), 1, "before the deadline: wait on");
+    assert_eq(_epw_verdict(0, 0, 100, 100), 0, "at the deadline: 0");
+    assert_eq(_epw_verdict(0, 0, 0 - 1, 0x7FFFFFFFFFFFFFFF), 1, "no limit: wait on for ever");
+    assert_eq(_epw_verdict(1 << 10, 0, 0 - 1, 5), 0 - 4, "a signal posted during the wait: -4");
+    assert_eq(_epw_verdict(1 << 10, 0, 100, 100), 0 - 4, "...before the deadline is looked at");
+    assert_eq(_epw_verdict(1 << 10, 1 << 10, 0 - 1, 5), 1, "...a blocked one does not end it");
+    assert_eq(_epw_verdict(1 << 18, 0, 0 - 1, 5), 1, "...nor does SIGCONT");
+    assert_eq(_epw_verdict((1 << 18) | (1 << 17), 0, 0 - 1, 5), 0 - 4, "...but another beside it does");
+    assert_eq(_epw_sooner(300, 200), 200, "the earlier of two times: the second");
+    assert_eq(_epw_sooner(200, 300), 200, "...the first");
+    assert_eq(_epw_sooner(300, 0 - 1), 300, "a wait without a limit never ends first");
+    assert_eq(_epw_sooner(300, 0), 0, "...but one that is due at once does");
+    # a process in a timed wait is listed as blocked, and a new process starts in none
+    _child_reset();
+    var ew1 = _child_alloc(7001, 0);
+    var ew2 = _child_alloc(7002, 1);
+    store64(ew2 + C_EPW_DL, 0 - 1);
+    store64(ew2 + C_EPW_SIG, 2);
+    assert_eq(_epw_waiting(ew2), 0, "on its way to the call: the loop has nothing to answer");
+    store64(ew2 + C_STRAT, STRAT_HELD);
+    assert_eq(_epw_waiting(ew2), 1, "held at the call: it has");
+    assert_eq(_child_pl_state(ew2, ew1), 6, "in a timed epoll_wait: 6 (blocked)");
+    store64(ew2 + C_STATE, CS_EXITED);
+    assert_eq(_child_pl_state(ew2, ew1), 7, "one that died in it: 7 (zombie)");
+    _child_free(ew2);
+    var ew3 = _child_alloc(7003, 1);
+    assert_eq(ew3, ew2, "the slot is reused");
+    assert_eq(load64(ew3 + C_EPW_DL), 0, "...in no wait");
+    assert_eq(_epw_waiting(ew3), 0, "...and not held");
+    assert_eq(load64(ew3 + C_EPW_SIG), 0, "...with no signal posted");
+    _child_reset();
+
+    test_group("connect-wait");
+    assert_eq(sc_wait_ms(0, 0), 8000, "no SC_TIMED: the ~8 s ceiling, whatever a4 holds");
+    assert_eq(sc_wait_ms(49152, 5), 8000, "a source port is not a flag");
+    assert_eq(sc_wait_ms(0 - 1, 5), 8000, "a negative source port is not one either");
+    assert_eq(sc_wait_ms(0x200000000, 5), 8000, "nor is another high bit");
+    assert_eq(sc_wait_ms(0x300000000, 5), 8000, "...nor one beside it");
+    assert_eq(sc_wait_ms(0x100000000, 5), 5, "SC_TIMED: the caller's 5 ms");
+    assert_eq(sc_wait_ms(0x10000C000, 250), 250, "...with a source port in the low bits");
+    assert_eq(sc_wait_ms(0x100000000, 0), 0, "SC_TIMED | 0 ms: do not wait");
+    assert_eq(sc_wait_ms(0x100000000, 0 - 1), 8000, "SC_TIMED, < 0: the ceiling");
+    assert_eq(sc_wait_ms(0x100000000, 8001), 8000, "...which no bound passes");
+
+    test_group("power-source");
+    assert_streq(agnos_nr_name(114), "power_source", "nr 114 = power_source (NOT Linux setregid)");
+    assert_eq(agnos_argc(114), 0, "power_source arity 0");
+    assert_eq(agnos_ptrmask(114), 0, "power_source has no pointer args");
+    assert_eq(agnos_to_linux_nr(114), 0 - 1, "power_source#114 -> no peer (EMULATE; Linux #114 is setregid)");
 
     return assert_summary();
 }

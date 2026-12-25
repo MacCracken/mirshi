@@ -7,7 +7,8 @@
 #   * SPAWN FROM DISK with a real argv — spawn_path#43 with SPAWN_F_ARGV, through
 #     sys_spawn_argv — and SPAWN_F_CLEANFD, so the child holds fds 0/1/2 (after any
 #     redirect) and nothing else of ours. argv[0] is the path the kernel opens: an absolute
-#     path on the ext2 root. There is no PATH search and no shell.
+#     path on the ext2 root. There is no PATH search (but exec_feed's, through path_which) and
+#     no shell.
 #   * WAIT with WAIT_BLOCK (sys_waitpid_block, 1.57.7). A plain #4 is a POLL that answers -2
 #     while the child lives; this module used to take that -2 as the result, so `run`
 #     returned Err before the child had finished and every `exec_*` reported "-2" as an
@@ -224,7 +225,9 @@ fn _agp_code(st): i64 {
 # know the tree bit) the root is killed alone before the wait — the WAIT_BLOCK below would
 # otherwise wait for a child nothing had signalled, for ever. The tree is lost then, never the
 # bound. CHANGELOG [6.6.10]
+# A `pid` of 1 or below is no child: it returns -1 and signals nothing. CHANGELOG [6.7.23]
 fn proc_kill_tree(pid, stbuf): i64 {
+    if (pid <= 1) { return 0 - 1; }
     if (sys_kill_tree(pid, 9) != 0) { sys_kill(pid, 9); }
     var st = _agp_wait(pid);
     if (st >= 0) { store32(stbuf, st); }
@@ -415,4 +418,151 @@ fn exec_env_str(args, env): i64 {
 fn exec_cmd(cmdline): i64 {
     var b[_SPAWN_ARGV_MAX];
     return _agp_wait_exit(_agp_spawn(&b, _agp_argv_line(&b, cmdline), 0, 0));
+}
+
+# -- exec_feed (6.7.22) --
+# lib/process.cyr's POSIX peer says what the verb is for. Here: three pipes (the child's fds 0, 1 and
+# 2), one interleaved O_NONBLOCK pump — the ring is 4080 bytes, so a parent that wrote all of stdin
+# before reading would block for ever on a child that answers as it reads — and the #4 poll, so the
+# child's EXIT ends it and not the end of its pipes. stdout is read and dropped: agnos has no
+# /dev/null, and a closed read end would fail the child's writes. KERNEL FLOOR 1.57.9 (the
+# O_NONBLOCK pipe write; an older kernel ignores the flag and blocks). CHANGELOG [6.7.22]
+
+# A pump's state, i64 slots: +0 the stdin write end, +8 stdout's and +16 stderr's read end (-1 once
+# closed), +24 input bytes written, +32 stderr bytes kept.
+const _AGP_FEED_STATE = 40;
+
+# Close the pipe end in `fs`'s slot `slot`, if it is open.
+fn _agp_feed_drop(fs, slot): i64 {
+    var fd = load64(fs + slot);
+    if (fd >= 0) { sys_close(fd); }
+    store64(fs + slot, 0 - 1);
+    return 0;
+}
+
+# Write what the stdin pipe has room for, closing it once all `n` bytes are in, or when the child
+# has closed its end (-1: agnos has no SIGPIPE). 1 when something moved, else 0.
+fn _agp_feed_in(fs, data, n): i64 {
+    if (load64(fs) < 0) { return 0; }
+    var off = load64(fs + 24);
+    if (off < n) {
+        var w = sys_write_nb(load64(fs), data + off, n - off);
+        if (w == 0) { return 0; }                        # no room yet
+        if (w > 0) { off = off + w; store64(fs + 24, off); }
+        if (w > 0 && off < n) { return 1; }
+    }
+    _agp_feed_drop(fs, 0);
+    return 1;
+}
+
+# One read of the output pipe in slot `slot`: stderr (16) is kept while `buf` has room, the rest and
+# stdout (8) are dropped. 1 when something moved, 0 when nothing is there; its end closes it.
+fn _agp_feed_out(fs, slot, buf, cap): i64 {
+    if (load64(fs + slot) < 0) { return 0; }
+    var drop[1024];
+    var to = &drop;
+    var want = 1024;
+    var kept = load64(fs + 32);
+    if (slot == 16 && kept < cap) { to = buf + kept; want = cap - kept; }
+    var r = sys_read_nb(load64(fs + slot), to, want);
+    if (r == 0 - 2) { return 0; }                        # nothing yet
+    if (r <= 0) { _agp_feed_drop(fs, slot); return 1; }
+    if (to != &drop) { store64(fs + 32, kept + r); }
+    return 1;
+}
+
+# Pump child `pid` until it has exited: its wait status, or -1 when it was not ours to reap. #4 is
+# asked when nothing moved, and every 64th pass besides — a process the child left behind can keep
+# its stderr busy for ever. What the child wrote last is read before this returns.
+fn _agp_feed_pump(fs, pid, data, n, buf, cap): i64 {
+    var st = 0 - 2;
+    var pass = 0;
+    while (st == 0 - 2) {
+        var moved = _agp_feed_in(fs, data, n);
+        moved = moved + _agp_feed_out(fs, 8, buf, cap);
+        moved = moved + _agp_feed_out(fs, 16, buf, cap);
+        pass = pass + 1;
+        if (moved == 0 || (pass & 63) == 0) { st = sys_waitpid(pid); }
+        if (moved == 0 && st == 0 - 2) { sys_sleep_ms(1); }
+    }
+    while (load64(fs + 32) < cap && _agp_feed_out(fs, 16, buf, cap) == 1) { }
+    return st;
+}
+
+# The argv blob for exec_feed: `prog`, the path the kernel opens, then args[1..]. Length or -1.
+fn _agp_feed_argv(b, prog, args): i64 {
+    var argc = vec_len(args);
+    if (argc > SPAWN_ARGC_MAX) { return 0 - 1; }
+    var off = _agp_put_elem(b, 0, _SPAWN_ARGV_MAX, prog, 0);
+    var i = 1;
+    while (i < argc && off > 0) {
+        off = _agp_put_elem(b, off, _SPAWN_ARGV_MAX, vec_get(args, i), 0);
+        i = i + 1;
+    }
+    return off;
+}
+
+# This process's own environment as a #43 env blob: the envp its kernel staged, which met the same
+# limits on its way in. Length; 0 — the kernel's default environment — when there is none.
+fn _agp_feed_env(e): i64 {
+    var base = _agnos_argv_base();
+    if (base == 0) { return 0; }
+    return _agnos_blob_ptrs(e, 0, _SPAWN_ENV_MAX, base + 8 + (load64(base) + 1) * 8, 0, 1);
+}
+
+# Arm the child's fds 0, 1 and 2 onto `p`'s three pipes and spawn it. Returns the pid, or < 0 with
+# every arm cleared (each #43 return clears them, a refusal's too).
+fn _agp_feed_spawn(p, b, blen, e, elen): i64 {
+    if (sys_exec_redirect(0, load64(p)) < 0) { return _agp_refuse(0 - 1); }
+    if (sys_exec_redirect_add(1, load64(p + 24)) < 0) { return _agp_refuse(0 - 1); }
+    if (sys_exec_redirect_add(2, load64(p + 40)) < 0) { return _agp_refuse(0 - 1); }
+    return _agp_spawn(b, blen, e, elen);
+}
+
+# Run `args` (a cstr vec) with data[0..n) on its stdin, stdout dropped and stderr kept in
+# err_buf[0..err_cap), and wait for its EXIT — not for a process it leaves behind holding the pipes.
+# args[0] with no `/` is looked up on PATH (path_which), and the child sees the path found as its
+# own name; it gets this process's environment. Returns the input bytes handed to the child's stdin
+# — fewer than `n` when it ended first — or -1 when nothing ran: an empty argv, a name PATH does not
+# have, a negative `n`, no pipe, a refused spawn. `err_len_out` (0: not wanted) gets the stderr
+# bytes kept; what is past `err_cap` is read and dropped. `status_out` is filled as
+# exec_capture_status fills it; there is no deadline on agnos, so never its -2. CHANGELOG [6.7.22]
+fn exec_feed(args, data, n, err_buf, err_cap, err_len_out, status_out): i64 {
+    store64(status_out, 0 - 1);
+    store64(status_out + 8, 0);
+    if (err_len_out != 0) { store64(err_len_out, 0); }
+    if (n < 0 || vec_len(args) < 1) { return _agp_refuse(0 - 1); }
+    var prog = _proc_prog(vec_get(args, 0));
+    if (prog == 0) { return _agp_refuse(0 - 1); }
+    var b[_SPAWN_ARGV_MAX];
+    var e[_SPAWN_ENV_MAX];
+    var blen = _agp_feed_argv(&b, prog, args);
+    var elen = _agp_feed_env(&e);
+    if (blen < 0 || elen < 0) { return _agp_refuse(0 - 1); }
+    var p[48];
+    var made = 0;
+    while (made < 3 && sys_pipe(&p + made * 16) >= 0) { made = made + 1; }
+    var pid = 0 - 1;
+    if (made == 3) { pid = _agp_feed_spawn(&p, &b, blen, &e, elen); }
+    else { _agp_refuse(0); }
+    var fs[_AGP_FEED_STATE];
+    store64(&fs, 0 - 1);
+    store64(&fs + 8, 0 - 1);
+    store64(&fs + 16, 0 - 1);
+    store64(&fs + 24, 0);
+    store64(&fs + 32, 0);
+    # The child's ends are the child's alone (else its end of file, and ours, would never come).
+    if (made > 0) { sys_close(load64(&p)); store64(&fs, load64(&p + 8)); }
+    if (made > 1) { sys_close(load64(&p + 24)); store64(&fs + 8, load64(&p + 16)); }
+    if (made > 2) { sys_close(load64(&p + 40)); store64(&fs + 16, load64(&p + 32)); }
+    var st = 0 - 1;
+    if (err_buf == 0) { err_cap = 0; }
+    if (pid >= 0) { st = _agp_feed_pump(&fs, pid, data, n, err_buf, err_cap); }
+    _agp_feed_drop(&fs, 0);
+    _agp_feed_drop(&fs, 8);
+    _agp_feed_drop(&fs, 16);
+    if (pid < 0) { return 0 - 1; }
+    if (err_len_out != 0) { store64(err_len_out, load64(&fs + 32)); }
+    _agp_store_status(status_out, st);
+    return load64(&fs + 24);
 }

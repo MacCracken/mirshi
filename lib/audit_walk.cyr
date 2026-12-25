@@ -196,98 +196,39 @@ fn str_starts_with_buf(buf, n, prefix): i64 {
     return 0;
 }
 
-# Portable (non-Linux) dir lister: fs.cyr's cross-platform checked lister (FindFirstFileW on
-# Windows, getdirentries on macOS, agnos getdents), with each entry's type asked of the
-# filesystem: DT_LNK (10) for a symlink, DT_DIR (4) for a directory, else DT_REG (8).
-# ⛔ 6.6.10: this marked EVERY entry DT_REG, so the walkers' recursive descent (which keys on
-# DT_DIR) never fired off Linux — `cyrius audit` on macOS and Windows checked the top level of
-# src/ and tests/ and nothing below — and it read an unlistable directory as empty. Returns 0,
-# or the lister's negative error. CHANGELOG [6.6.10]
+# _aw_dir_list_typed with each type one of three: DT_LNK (10) for a symlink, DT_DIR (4) for a
+# directory, else DT_REG (8) — a FIFO, a socket and a device are 8 here and their own d_type there.
+# (Until 6.7.22 this was the lister off Linux and asked the filesystem about every entry; until
+# 6.6.10 it marked every entry DT_REG, so `cyrius audit` descended nowhere off Linux.)
 fn _aw_dir_list_portable(path, out_names, out_dtypes): i64 {
-    var names = vec_new();
-    var lr = dir_list_checked(path, names);
-    var i = 0;
-    while (i < vec_len(names)) {
-        var nm = vec_get(names, i);
-        var full = path_join(path, nm);
-        var dt = 8;                                   # DT_REG
-        if (is_symlink(full) == 1) { dt = 10; }       # DT_LNK
-        elif (is_dir(full) == 1) { dt = 4; }          # DT_DIR
-        vec_push(out_names, nm);
-        vec_push(out_dtypes, dt);
-        i = i + 1;
+    var from = vec_len(out_dtypes);
+    var lr = _aw_dir_list_typed(path, out_names, out_dtypes);
+    for (var i = from; i < vec_len(out_dtypes); i = i + 1) {
+        var dt = vec_get(out_dtypes, i);
+        if (dt != DT_LNK && dt != DT_DIR) { vec_set(out_dtypes, i, DT_REG); }
     }
-    if (lr < 0) { return lr; }
-    return 0;
+    return lr;
 }
 
-# Walk one directory and emit (name, dtype) pairs into two parallel vecs. Names
-# are str_from'd. Skips "." and "..". On Linux (x86/aarch64) uses getdents64
-# directly so it can expose d_type and skip DT_LNK; SYS_GETDENTS64 is Linux-only
-# (and the Linux dirent byte offsets differ from macOS), so Windows / macOS /
-# agnos route through the portable lister above. (Added cross-platform at v6.2.25
-# when `cyrius audit` began including this walker — the CLI cross-compiles to PE.)
-# Returns 0 when the whole directory was listed, or a NEGATIVE error (the open's or the
-# getdents' errno) — 6.6.10: both used to end the listing as if the directory were empty.
+# Walk one directory and emit (name, dtype) pairs into two parallel vecs: lib/fs.cyr's _fs_list, on
+# every target (6.7.22; this file had a getdents64 loop of its own for Linux). "." and ".." are
+# skipped; a type the filesystem does not record is asked. Returns 0 when the whole directory was
+# listed, or a NEGATIVE error (the open's or the read's) — 6.6.10: both used to end the listing as if
+# the directory were empty. CHANGELOG [6.7.22]
 fn _aw_dir_list_typed(path, out_names, out_dtypes): i64 {
-    # Linux x86/aarch64 only — the getdents64 block (and SYS_GETDENTS64) must be
-    # #ifndef'd OUT of the PE / Mach-O / agnos compiles, since the early-`return`
-    # below does NOT stop the compiler from type-checking code that follows it.
+    var lr = _fs_list(path, out_names, out_dtypes, 0);
     #ifndef CYRIUS_TARGET_WIN
     #ifndef CYRIUS_TARGET_MACOS
     #ifndef CYRIUS_TARGET_AGNOS
-    # Exactly the Str's bytes, NUL-terminated (lib/fs.cyr's listers' _fs_cpath), and
-    # O_DIRECTORY: the kernel refuses a non-directory at path resolution (-ENOTDIR, which the
-    # walkers report as an unlistable directory). With O_RDONLY alone a FIFO at `path` blocked
-    # in open(2) until a writer came, so the walk never returned. CHANGELOG [6.7.12]
-    var cpath[4096];
-    if (_fs_cpath(path, &cpath, 4096) < 0) { return 0 - 36; }   # ENAMETOOLONG / an embedded NUL
-    var fd = sys_open(&cpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-    if (fd < 0) { return fd; }
-    var sbuf[4096];                 # STACK (6.6.10): was an unchecked alloc per directory
-    var buf = &sbuf;
-    var rgo = 1;
-    while (rgo == 1) {
-        var n = syscall(SYS_GETDENTS64, fd, buf, 4096);
-        if (n < 0) { sys_close(fd); return n; }
-        if (n == 0) { rgo = 0; }
-        else {
-            var pos = 0;
-            while (pos < n) {
-                var reclen = load16(buf + pos + 16);
-                var dtype = load8(buf + pos + 18);
-                var name = buf + pos + 19;
-                var skip = 0;
-                if (load8(name) == 46) {
-                    if (load8(name + 1) == 0) { skip = 1; }
-                    if (load8(name + 1) == 46) {
-                        if (load8(name + 2) == 0) { skip = 1; }
-                    }
-                }
-                if (skip == 0) {
-                    var nstr = str_clone(str_from(name));
-                    # DT_UNKNOWN (0): the filesystem does not fill d_type — ask it, so the
-                    # descent still happens there. CHANGELOG [6.6.10]
-                    if (dtype == 0) {
-                        var ufull = path_join(path, nstr);
-                        dtype = 8;
-                        if (is_symlink(ufull) == 1) { dtype = 10; }
-                        elif (is_dir(ufull) == 1) { dtype = 4; }
-                    }
-                    vec_push(out_names, nstr);
-                    vec_push(out_dtypes, dtype);
-                }
-                pos = pos + reclen;
-            }
-        }
+    # -1 is also a path that holds a NUL or passes PATH_MAX: the note says ENAMETOOLONG for it.
+    if (lr == 0 - 1) {
+        var cpath[4096];
+        if (_fs_cpath(path, &cpath, 4096) < 0) { return 0 - 36; }
     }
-    sys_close(fd);
-    return 0;
     #endif
     #endif
     #endif
-    # Windows / macOS / agnos (also the unreachable tail on Linux): cross-platform.
-    return _aw_dir_list_portable(path, out_names, out_dtypes);
+    return lr;
 }
 
 # The AW_*_ERROR_FILES note for a directory a walker could not list. CHANGELOG [6.6.10]

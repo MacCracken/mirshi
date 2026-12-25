@@ -1,6 +1,6 @@
 # 0015 — I/O multiplexing: supervisor-emulated epoll + timerfd, execute-in-child pipe
 
-**Status**: Accepted (v1.7.0 — epoll_create#19 / epoll_ctl#20 / epoll_wait#21 / timerfd_create#22 / timerfd_settime#23 / pipe#25)
+**Status**: Accepted (v1.7.0 — epoll_create#19 / epoll_ctl#20 / epoll_wait#21 / timerfd_create#22 / timerfd_settime#23 / pipe#25); **amended v1.14.0** (see the *Amendment* below)
 **Date**: 2026-07-01
 
 ## Context
@@ -129,3 +129,20 @@ delta in v1.7.0 (`pipe2=293`).
   not rejected: no agnos-reachable epoll-on-pipe pattern exists (no fork; spawn passes no fds), so it
   would be dead machinery today. The reserved `PIPE_BASE`/`C_PIPE_TBL` make it additive when a consumer
   needs it.
+
+## Amendment (v1.14.0)
+
+[ADR 0021](0021-epoll-1-57-17-form-held-timed-wait.md) replaces the epoll half of this record with the form
+agnos 1.57.17 gave it.
+- **Consequence (1) is closed.** Nothing resolves a socket by `id & 7` any more: op 1 refuses the tagged handle, as
+  the kernel does, and op 3 names a conn or listener exactly (`EP_TCP | id`).
+- An instance holds 128 watches (not 8), each with its interest; op 3 sets or deletes one target.
+- `epoll_wait#21` with `EPW_TIMED` waits for its caller's time. The rejected alternative, a park, is what it does now:
+  the wake source that was missing is a signalfd for SIGCHLD, polled together with the sockets.
+- Consequence (5) was closed in part by v1.12.2: `close#6` frees a signalfd's slot too.
+- Consequence (2), a real child fd that cannot be watched, stands.
+- Consequence (3) is wrong as written. The read runs in the child, so a pipe read with no writer blocks that
+  process only: measured with a child that waits on an inherited pipe while its parent sleeps and then writes.
+- The survey under *pipe* is out of date. agnos has `fork#96` now, and since mirshi 1.13.1 a spawned child inherits
+  its creator's fds ([ADR 0020](0020-process-environment-lexical-cwd-init-env-inherited-fds.md)), so a pipe can join
+  two processes. The choice stands: a real child pipe is inherited like any other fd.

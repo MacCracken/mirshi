@@ -1,6 +1,7 @@
 # fdlopen.cyr — foreign-dlopen: full-libc access for static cyrius binaries
 # Usage: include "lib/fdlopen.cyr"
-# Includes its own definers (6.6.9): alloc.cyr, string.cyr, mmap.cyr, dynlib.cyr, fnptr.cyr.
+# Includes its own definers (6.6.9): syscalls.cyr, alloc.cyr, string.cyr, mmap.cyr, dynlib.cyr, fnptr.cyr,
+# io.cyr.
 #
 # The pattern pfalcon/foreign-dlopen + Cosmopolitan libc use to get
 # a fully-initialised glibc into a static binary's address space
@@ -29,11 +30,11 @@
 #         into our address space.
 #      b. Allocates a fresh 64 KB stack region (mmap anon).
 #      c. Lays out the kernel-style startup stack — `argc`, `argv[0..]`,
-#         envp, auxv (sourced from /proc/self/auxv via
-#         `dynlib_read_auxv`) — at the bottom of the new region.
-#         Auxv AT_PHDR / AT_BASE / AT_ENTRY are set from the helper's
-#         parsed ELF headers, not from our /proc/self/auxv (which
-#         describes cyrius itself).
+#         envp, auxv (sourced from this process's own auxv via
+#         `dynlib_read_auxv`: the initial stack's, since 6.7.21) — at
+#         the bottom of the new region. Auxv AT_PHDR / AT_BASE /
+#         AT_ENTRY are set from the helper's parsed ELF headers, not
+#         from our auxv (which describes cyrius itself).
 #      d. `dl_setjmp` captures our return state.
 #      e. Jumps to ld.so's ELF entry point with RSP pointing at the
 #         constructed stack. ld.so runs its normal `_dl_start` flow,
@@ -98,7 +99,8 @@
 #   FDL_ERR_LDSO_MISSING    = -2  ld-linux-x86-64.so.2 not found
 #   FDL_ERR_MMAP_FAILED     = -3  mmap of helper / ld.so / stack failed
 #   FDL_ERR_ELF_PARSE       = -4  helper or ld.so ELF header bogus
-#   FDL_ERR_AUXV_READ       = -5  /proc/self/auxv unreadable
+#   FDL_ERR_AUXV_READ       = -5  no auxv readable (no landing ran and
+#                                 /proc/self/auxv unreadable; 6.7.21)
 #   FDL_ERR_ARCH_UNSUPPORTED = -6  not x86_64 Linux
 #   FDL_ERR_CALLBACK_FAILED = -7  helper ran but callback never fired
 #
@@ -115,6 +117,7 @@ include "lib/string.cyr"
 include "lib/mmap.cyr"
 include "lib/dynlib.cyr"
 include "lib/fnptr.cyr"
+include "lib/io.cyr"         # env_block: the helper path's HOME (_fdlopen_helper_path)
 
 # Error codes — cyrius enums don't accept negative literals, so these
 # live as plain constants. Returned as negative values from init:
@@ -123,7 +126,11 @@ include "lib/fnptr.cyr"
 #   FDL_ERR_LDSO_MISSING      = -2  ld-linux-x86-64.so.2 not found
 #   FDL_ERR_MMAP_FAILED       = -3  mmap of helper / ld.so / stack failed
 #   FDL_ERR_ELF_PARSE         = -4  helper or ld.so ELF header bogus
-#   FDL_ERR_AUXV_READ         = -5  /proc/self/auxv unreadable
+#   FDL_ERR_AUXV_READ         = -5  no auxv readable: no landing stored the initial
+#                                   stack's anchor (a `shared;` / `object;` image
+#                                   loaded by a foreign host) and /proc/self/auxv
+#                                   cannot be read (6.7.21: it was /proc only, so a
+#                                   chroot without /proc or no free fd)
 #   FDL_ERR_ARCH_UNSUPPORTED  = -6  not x86_64 Linux
 #   FDL_ERR_CALLBACK_FAILED   = -7  helper ran but callback never fired
 #   FDL_ERR_UNINIT            = -8  orchestration not yet landed (v5.5.28)
@@ -347,8 +354,8 @@ const _FDL_SYSTEM_HELPER = "/usr/lib/cyrius/dlopen-helper";
 # which read HOME from /proc/self/environ (the invoker's, kept across a setuid exec) and ran
 # $HOME/.cyrius/dlopen-helper in-process: a setuid-root program on that backend ran a local
 # user's code as root, and offered no way to ask for fdlopen_init_trusted. Now
-# `_fdlopen_secure_exec` (the kernel's AT_SECURE, a real/effective uid or gid mismatch, or an
-# auxv this process may not read) sends every entry — the path, `fdlopen_helper_available`,
+# `_fdlopen_secure_exec` (the kernel's AT_SECURE, a real/effective uid or gid mismatch, or no
+# auxv this process can read at all) sends every entry — the path, `fdlopen_helper_available`,
 # `fdlopen_init_full` — to the root-owned system helper, verified, or -9 (FDL_ERR_UNTRUSTED);
 # `fdlopen_trusted_only(1)` asks for the same in any process. CHANGELOG [6.7.18]
 var _fdl_trusted_only = 0;
@@ -367,8 +374,14 @@ fn fdlopen_trusted_only(on): i64 {
 }
 
 # 1 when this process may not trust its invoker's environment: the kernel set AT_SECURE (23) in
-# its auxv, its real and effective uid or gid differ, or its auxv cannot be read (a non-dumpable
-# process — every secure exec that is not root — reads /proc/self/auxv as EACCES): fail closed.
+# its auxv — the kernel's own answer for a setuid / setgid exec, file capabilities or an LSM
+# transition, the one glibc's __libc_enable_secure reads — its real and effective uid or gid
+# differ, or no auxv can be read at all: fail closed. 6.7.21: the auxv is the initial stack's
+# (dynlib_read_auxv), which every Linux executable can read, so AT_SECURE decides; it was
+# /proc/self/auxv, unreadable to every non-dumpable process (EACCES), so a non-dumpable process
+# that was no secure exec read as one, and so did any process in a chroot without /proc or with
+# no free descriptor. Fail-closed remains where nothing is readable: no landing ran (a `shared;`
+# / `object;` image loaded by a foreign host) and /proc cannot be read. CHANGELOG [6.7.18] [6.7.21]
 fn _fdlopen_secure_exec(): i64 {
     if (_fdl_secure_test == 1) { return 1; }
     #ifdef CYRIUS_TARGET_LINUX
@@ -406,16 +419,14 @@ fn _fdlopen_helper_path(buf, bufsz): i64 {
         memcpy(buf, _FDL_SYSTEM_HELPER, c + 1);   # with its NUL
         return c;
     }
-    # Read HOME from environ via getenv-style walk. Since we may
-    # be called before any libc bootstrap, walk /proc/self/environ
-    # directly. Fallback: /home/$USER if HOME is empty.
-    var fd = syscall(2, "/proc/self/environ", 0, 0);  # O_RDONLY
-    if (fd < 0) { return 0; }
-    var envbuf = alloc(8192);
-    if (envbuf == 0) { syscall(3, fd); return 0; }
-    var n = syscall(0, fd, envbuf, 8192);
-    syscall(3, fd);
-    if (n <= 0) { return 0; }
+    # HOME from the environment block (lib/io.cyr's env_block, the one getenv reads): read whole and
+    # once. This read /proc/self/environ itself, ONE 8,192-byte read into a fresh alloc() per call,
+    # so a HOME past the first 8 KiB of the environment (a long PATH or LS_COLORS before it) was not
+    # seen and the helper read as absent — the window getenv lost in 6.5.36. The last HOME= entry
+    # wins, as it did. CHANGELOG [6.7.20]
+    var n = 0;
+    var envbuf = env_block(&n);
+    if (envbuf == 0) { return 0; }
 
     # Walk NUL-separated KEY=VALUE entries, find HOME=
     var i = 0;
@@ -458,6 +469,12 @@ fn fdlopen_helper_available(): i64 {
     # agree, or a consumer (lib/tls.cyr:218) sees "available" and then fails to init.
     return 0;
     #endif
+    # An ELF / Linux facility: declined on Windows, and the body is compiled out there — its raw
+    # stat (4) has no PE route, so it warned in every PE build that linked this file (it answered
+    # -38, so the value is the same 0). CHANGELOG [6.7.20]
+    #ifdef CYRIUS_TARGET_WIN
+    return 0;
+    #else
     # A secure exec (or a caller that asked) has a helper only when the root-owned system one
     # verifies — never "available" for one that fdlopen_init_full would then refuse.
     # CHANGELOG [6.7.18]
@@ -472,6 +489,7 @@ fn fdlopen_helper_available(): i64 {
     var rc = syscall(4, pathbuf, statbuf);
     if (rc < 0) { return 0; }
     return 1;
+    #endif
 }
 
 # ================================================================
@@ -516,6 +534,12 @@ fn _fdlopen_mmap_elf_v(path, out_info, verify): i64 {
     # proceed into x86-only code. CHANGELOG [6.6.4]
     return 0 - 1;
     #endif
+    # Declined on Windows, the body compiled out: its raw fstat (5) and mprotect (10) have no PE
+    # route (each warned in every PE build; the fstat answered -38, so this returned -1 there
+    # too). CHANGELOG [6.7.20]
+    #ifdef CYRIUS_TARGET_WIN
+    return 0 - 1;
+    #else
     var oflags = 0;                    # O_RDONLY
     if (verify == 1) { oflags = 0x20000; }   # | O_NOFOLLOW (x86_64 Linux)
     var fd = syscall(2, path, oflags, 0);
@@ -637,6 +661,7 @@ fn _fdlopen_mmap_elf_v(path, out_info, verify): i64 {
     store64(out_info + 24, ephnum);
     store64(out_info + 32, ephent);
     return 0;
+    #endif
 }
 
 # ---------------------------------------------------------------
@@ -804,7 +829,7 @@ fn _fdlopen_run_loader(state): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     return 0 - 3;   # Linux-host-only (raw auxv/loader syscalls mis-dispatch on agnos)
     #endif
-    # Read /proc/self/auxv once
+    # Read this process's auxv once (the initial stack's; /proc/self/auxv where no landing ran)
     var auxv = alloc(4096);
     if (auxv == 0) { return 0 - 3; }
     var auxv_len = dynlib_read_auxv(auxv, 4096);
@@ -950,6 +975,11 @@ fn _fdlopen_verify_trusted(path): i64 {
     # fstatat(AT_SYMLINK_NOFOLLOW), so without this the check would SUCCEED and misread.
     return 0;
     #endif
+    # Windows: never trusted, the body compiled out — its raw lstat (6) has no PE route (it warned
+    # in every PE build and answered -38, so this returned 0 there too). CHANGELOG [6.7.20]
+    #ifdef CYRIUS_TARGET_WIN
+    return 0;
+    #else
     var st[144];
     var r = syscall(6, path, &st);              # lstat(path, &st)
     if (r < 0) { return 0; }
@@ -959,6 +989,7 @@ fn _fdlopen_verify_trusted(path): i64 {
     if (uid != 0) { return 0; }                    # not root-owned
     if ((mode & 0x12) != 0) { return 0; }          # group/other-writable (0o022)
     return 1;
+    #endif
 }
 
 # fdlopen using a TRUSTED, root-owned system helper — for setuid-root consumers

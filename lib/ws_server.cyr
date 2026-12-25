@@ -4,13 +4,15 @@
 # WS_CLOSING / WS_CLOSED states are ws.cyr's enum constants, one home per name (a second copy here
 # made `cyrius distlib`'s owner rule refuse every WS_* name as a tie). CHANGELOG [6.7.12]
 # Self-sufficient: includes syscalls.cyr, alloc.cyr, string.cyr, str.cyr, net.cyr, ws.cyr, sha1.cyr and
-# two folds — bayan (base64_encode; base64.cyr was folded into it) and sandhi
-# (sandhi_server_find_header; http_server.cyr was folded into it) — whose bundles carry their
-# own requires blocks since 6.6.19 R1. CHANGELOG [6.6.19]
+# two folds — bayan (bayan_base64_encode_into; base64.cyr was folded into it) and sandhi
+# (`_hsv_header_span`, the in-place header reader under sandhi_server_find_header; http_server.cyr
+# was folded into it) — whose bundles carry their own requires blocks since 6.6.19 R1.
+# CHANGELOG [6.6.19], [6.7.19]
 #
 # Design: integrates with sandhi's HTTP server (formerly lib/http_server.cyr) — an HTTP
 # handler detects a WS upgrade request, calls ws_server_handshake(cfd, buf, n) to upgrade in
-# place, then runs the read/write loop. When the loop exits, the http
+# place (or ws_server_handshake_a(a, ...) to put the 24-byte handle on its connection arena),
+# then runs the read/write loop. When the loop exits, the http
 # handler returns and http_server_run closes cfd as normal.
 #
 # Shipped post-4.5.0. v5.6.13: SHA-1 extracted to lib/sha1.cyr.
@@ -56,16 +58,23 @@ fn _wss_sha1(data, len, digest_out): i64 {
 #   +8  state    WS_OPEN | WS_CLOSING | WS_CLOSED
 #   +16 partial  in-progress message buffer (or 0)
 
-# Allocate a new WebSocket server handle wrapping an already-upgraded fd.
-# Normally you get one back from ws_server_handshake; use this directly only
-# if you're driving the upgrade yourself.
-fn ws_server_new(fd): i64 {
-    var ws = alloc(24);
+# A new WebSocket server handle wrapping the already-upgraded `fd`, its 24 bytes taken from the
+# Allocator `a` (an arena the caller resets when the connection ends), or 0 when `a` refuses them.
+# Normally you get one back from ws_server_handshake_a. CHANGELOG [6.7.19]
+fn ws_server_new_a(a, fd): i64 {
+    var ws = alloc_via(a, 24);
     if (ws == 0) { return 0; }
     store64(ws, fd);
     store64(ws + 8, WS_OPEN);
     store64(ws + 16, 0);
     return ws;
+}
+
+# Allocate a new WebSocket server handle wrapping an already-upgraded fd, on the global heap
+# (ws_server_new_a on default_alloc()). Normally you get one back from ws_server_handshake; use
+# this directly only if you're driving the upgrade yourself.
+fn ws_server_new(fd): i64 {
+    return ws_server_new_a(default_alloc(), fd);
 }
 
 # Accessor: underlying socket file descriptor for a ws handle.
@@ -82,22 +91,77 @@ fn _wss_b64_char(c): bool {
     return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 43 || c == 47;
 }
 
-# Parse req_buf as a WebSocket upgrade. On success: send 101 Switching
-# Protocols + Sec-WebSocket-Accept, return upgraded ws handle. On failure
-# (not a valid WS upgrade): return 0 — caller should respond 400. Also 0 when
-# the 101 response could not be sent in full (v6.6.8): the peer never saw the
-# upgrade, so there is no WebSocket to hand back.
-fn ws_server_handshake(cfd, req_buf, req_len): i64 {
-    var upgrade = sandhi_server_find_header(req_buf, req_len, "Upgrade");
-    var conn    = sandhi_server_find_header(req_buf, req_len, "Connection");
-    var version = sandhi_server_find_header(req_buf, req_len, "Sec-WebSocket-Version");
-    var key     = sandhi_server_find_header(req_buf, req_len, "Sec-WebSocket-Key");
+# The 101 response the handshake sends: its fixed text (97 bytes), the 28-byte accept value and
+# the closing CRLF CRLF — 129 bytes; the buffer it is built in.
+const _WSS_RESP_MAX = 160;
+# The key and the RFC 6455 GUID the accept value is the SHA-1 of: 24 + 36 bytes.
+const _WSS_CONCAT_MAX = 64;
 
-    if (upgrade == 0 || conn == 0 || version == 0 || key == 0) { return 0; }
-    if (streq(version, "13") == 0) { return 0; }
+# Header `name`'s field value in req_buf[0, req_len), read IN PLACE (sandhi's own span reader, so
+# it is the value sandhi_server_find_header would copy: the line's CR and the SP / HTAB around the
+# value left out): its offset, with the length the handshake judges stored at out_len — up to a
+# NUL inside the value, where that copy ended — or -1 when the header is absent. The value is
+# read through a slice of exactly its bytes.
+fn _wss_header(req_buf, req_len, name, out_len): i64 {
+    var vl[8];
+    var vs = _hsv_header_span(req_buf, req_len, name, &vl);
+    if (vs < 0) { return 0 - 1; }
+    var n = load64(&vl);
+    var v: [u8] = 0;
+    slice_set(&v, req_buf + vs, n);
+    var i = 0;
+    while (i < n) {
+        if (v[i] == 0) { n = i; }
+        i += 1;
+    }
+    store64(out_len, n);
+    return vs;
+}
+
+# 1 when the n bytes at p are exactly the NUL-terminated `lit`.
+fn _wss_span_is(p, n, lit): bool {
+    if (n != strlen(lit)) { return false; }
+    return memeq(p, lit, n) == 1;
+}
+
+# Append the NUL-terminated `s` to buf at pos; the new pos.
+fn _wss_put(buf, pos, s): i64 {
+    var n = strlen(s);
+    memcpy(buf + pos, s, n);
+    return pos + n;
+}
+
+# Parse req_buf as a WebSocket upgrade. On success: send 101 Switching Protocols +
+# Sec-WebSocket-Accept and return the upgraded ws handle, its 24 bytes taken from the Allocator
+# `a`. On failure (not a valid WS upgrade): return 0 — caller should respond 400. Also 0 when `a`
+# refuses the handle (nothing is sent then) or the 101 response could not be sent in full (v6.6.8):
+# the peer never saw the upgrade, so there is no WebSocket to hand back.
+#
+# ⛔ 6.7.19 (bote's filing, issues/archived/2026-11-02-bote-ws-server-handshake-keeps-client-headers-on-heap.md):
+# NOTHING BUT THE HANDLE IS ALLOCATED. The four headers were copied to the global heap
+# (sandhi_server_find_header) BEFORE any was judged, so a client's 60 KB Upgrade header was kept
+# whether the upgrade was refused or not (60,064 B per refused request), and every handshake also
+# kept the key/GUID concatenation, the digest, the base64 accept value, the 101's str_builder and
+# sha1's working buffers (1,600 B per upgrade, plus every byte of an unbounded Connection header).
+# The headers are now judged where they lie, so a refusal keeps nothing; the concatenation, the
+# digest, the accept value and the 101 are stack buffers; and the handle is the only allocation —
+# on `a`, taken BEFORE the 101 is sent. CHANGELOG [6.7.19]
+fn ws_server_handshake_a(a, cfd, req_buf, req_len): i64 {
+    var ul[8];
+    var cl[8];
+    var vl[8];
+    var kl[8];
+    var us = _wss_header(req_buf, req_len, "Upgrade", &ul);
+    var cs = _wss_header(req_buf, req_len, "Connection", &cl);
+    var vs = _wss_header(req_buf, req_len, "Sec-WebSocket-Version", &vl);
+    var ks = _wss_header(req_buf, req_len, "Sec-WebSocket-Key", &kl);
+
+    if (us < 0 || cs < 0 || vs < 0 || ks < 0) { return 0; }
+    if (!_wss_span_is(req_buf + vs, load64(&vl), "13")) { return 0; }
     # Upgrade header may be "websocket" (case-insensitive); accept the common form.
-    # sandhi_server_find_header preserves case. Tolerate "websocket" / "WebSocket".
-    if (streq(upgrade, "websocket") == 0 && streq(upgrade, "WebSocket") == 0) {
+    # The value keeps its case. Tolerate "websocket" / "WebSocket".
+    var up = req_buf + us;
+    if (!_wss_span_is(up, load64(&ul), "websocket") && !_wss_span_is(up, load64(&ul), "WebSocket")) {
         return 0;
     }
 
@@ -105,46 +169,48 @@ fn ws_server_handshake(cfd, req_buf, req_len): i64 {
     # — exactly 24 chars including the trailing `=` padding. Reject any
     # other length so we don't derive an Accept from malformed input.
     # See CHANGELOG [5.11.16].
-    var klen = strlen(key);
+    var klen = load64(&kl);
     if (klen != 24) { return 0; }
     # 6.7.18 (D1): the key's 24 bytes are read through a slice — 22 of the base64 alphabet and the
     # two '=' of a 16-byte value's padding; any other key is refused like a wrong length (its
     # Accept would be derived from bytes no client sent as a key). CHANGELOG [6.7.18]
-    var ks: [u8] = 0;
-    slice_set(&ks, key, klen);
+    var key: [u8] = 0;
+    slice_set(&key, req_buf + ks, klen);
     var ki = 0;
     while (ki < 22) {
-        if (!_wss_b64_char(ks[ki])) { return 0; }
+        if (!_wss_b64_char(key[ki])) { return 0; }
         ki += 1;
     }
-    if (ks[22] != 61 || ks[23] != 61) { return 0; }
+    if (key[22] != 61 || key[23] != 61) { return 0; }
+
     var magic = _WSS_MAGIC;
     var mlen = strlen(magic);
-    var concat_len = klen + mlen;
-    var concat = alloc(concat_len);
-    if (concat == 0) { return 0; }
-    memcpy(concat, key, klen);
-    memcpy(concat + klen, magic, mlen);
+    var concat[_WSS_CONCAT_MAX];
+    memcpy(&concat, req_buf + ks, klen);
+    memcpy(&concat + klen, magic, mlen);
+    var digest[24];
+    if (_wss_sha1(&concat, klen + mlen, &digest) != 0) { return 0; }
 
-    var digest = alloc(20);
-    if (digest == 0) { return 0; }
-    if (_wss_sha1(concat, concat_len, digest) != 0) { return 0; }
-    var accept_b64 = base64_encode(digest, 20);
-    if (accept_b64 == 0) { return 0; }
+    # The 101 response, built on the stack: the fixed lines, the accept value encoded in place.
+    var resp[_WSS_RESP_MAX];
+    var rlen = _wss_put(&resp, 0, "HTTP/1.1 101 Switching Protocols\r\n");
+    rlen = _wss_put(&resp, rlen, "Upgrade: websocket\r\n");
+    rlen = _wss_put(&resp, rlen, "Connection: Upgrade\r\n");
+    rlen = _wss_put(&resp, rlen, "Sec-WebSocket-Accept: ");
+    var al = bayan_base64_encode_into(&digest, 20, &resp + rlen, _WSS_RESP_MAX - 4 - rlen);
+    if (al < 0) { return 0; }
+    rlen = _wss_put(&resp, rlen + al, "\r\n\r\n");
 
-    # Send 101 response
-    var sb = str_builder_new();
-    str_builder_add_cstr(sb, "HTTP/1.1 101 Switching Protocols\r\n");
-    str_builder_add_cstr(sb, "Upgrade: websocket\r\n");
-    str_builder_add_cstr(sb, "Connection: Upgrade\r\n");
-    str_builder_add_cstr(sb, "Sec-WebSocket-Accept: ");
-    str_builder_add_cstr(sb, accept_b64);
-    str_builder_add_cstr(sb, "\r\n\r\n");
-    var resp = str_data(str_builder_build(sb));
-    var rlen = strlen(resp);
-    if (sock_send_all(cfd, resp, rlen) != rlen) { return 0; }
+    var ws = ws_server_new_a(a, cfd);
+    if (ws == 0) { return 0; }
+    if (sock_send_all(cfd, &resp, rlen) != rlen) { return 0; }
+    return ws;
+}
 
-    return ws_server_new(cfd);
+# ws_server_handshake_a with the handle on the global heap (default_alloc()): a refused upgrade
+# keeps nothing there, a completed one its 24-byte handle.
+fn ws_server_handshake(cfd, req_buf, req_len): i64 {
+    return ws_server_handshake_a(default_alloc(), cfd, req_buf, req_len);
 }
 
 # ================================================================
@@ -159,8 +225,12 @@ fn ws_server_handshake(cfd, req_buf, req_len): i64 {
 
 # Read one frame's header from `fd` into h (four i64 slots): h[0] the opcode, h[8] the payload
 # length, h[16] 1 when the frame is masked, h[24] the mask key (byte k at bits 8k). Returns 0, or
-# 0 - 1 on socket error / close, a length over `max` or WS_MAX_PAYLOAD, or a 64-bit length with
-# any of its top 32 bits set.
+# 0 - 1 on socket error / close, a length over `max` or WS_MAX_PAYLOAD, a 64-bit length with
+# any of its top 32 bits set, or a control frame RFC 6455 §5.5 forbids (over 125 bytes, or
+# fragmented: FIN clear) — the last refused as soon as its length is read, before the mask
+# (lib/ws.cyr's _ws_control_frame_bad, 6.7.19's a11: ws_server_recv_frame returned such a frame,
+# and ws_server_recv answered a fragmented PING with a pong and a fragmented CLOSE with a close).
+# CHANGELOG [6.7.19]
 #
 # ⚠ 6.6.10 (the CYRIUS-2026-0011 sweep). The header, extended-length and mask reads took ONE read each
 # and treated a short one as a dead connection, so a healthy client whose frame arrived split
@@ -194,6 +264,7 @@ fn _wss_recv_header(fd, max, h): i64 {
         len = slice_get_be(&e, 4, 4);
     }
 
+    if (_ws_control_frame_bad(hs[0], len) == 1) { return 0 - 1; }   # 6.7.19's a11
     if (len < 0 || len > max || len > WS_MAX_PAYLOAD) { return 0 - 1; }
 
     # Mask key (4 bytes) — required for client→server frames per RFC 6455
@@ -235,7 +306,8 @@ fn _wss_recv_payload(fd, h, buf, len): i64 {
 # Unmasks the payload in place (server reads MASKED client frames).
 # Writes the opcode to *opcode_out.
 # Returns the payload length, or 0 - 1 on socket error / close / a frame that breaks a bound
-# (_wss_recv_header).
+# (_wss_recv_header: over `max` or WS_MAX_PAYLOAD, or a control frame over 125 bytes or with FIN
+# clear, RFC 6455 §5.5, 6.7.19). After -1 the stream is mid-frame: the caller closes the connection.
 fn ws_server_recv_frame(ws, payload_buf, max, opcode_out): i64 {
     var fd = ws_server_fd(ws);
     var h: i64[4];
@@ -246,14 +318,26 @@ fn ws_server_recv_frame(ws, payload_buf, max, opcode_out): i64 {
     return len;
 }
 
-# Send a frame. Server-to-client frames are NOT masked per RFC 6455. Returns 0, or -errno when
-# the frame could not be sent in full.
-# ⚠ v6.6.8: both writes go through sock_send_all. This used to call sock_send and drop its count,
+# Send one frame whose payload is p1[0, l1) followed by p2[0, l2) (l2 may be 0). Server-to-client
+# frames are NOT masked per RFC 6455. Returns 0, -22 (EINVAL) for a negative length or a control
+# frame over 125 bytes (lib/ws.cyr's _ws_control_too_long) — nothing is sent —, or -errno when the
+# frame could not be sent in full. ws_server_send_frame is its one-part form; ws_server_send_close
+# sends the status code from its stack and the reason from where it lies, so nothing is allocated
+# (6.7.19).
+# ⛔ 6.7.19 (a7): a CLOSE / PING / PONG over RFC 6455 §5.5's 125 bytes went out with a 16-bit length
+# (ws_server_send_close(ws, 1000, <200-byte reason>) wrote 88 7E 00 CA and returned 0), which a
+# conforming peer fails with 1002. It is refused before a byte is written. A negative length wrote
+# a 2-byte header announcing garbage (ws_server_send_frame(ws, WS_OP_TEXT, "x", -1): 81 FF) and
+# returned 0; it is refused the same way. CHANGELOG [6.7.19]
+# ⚠ v6.6.8: every write goes through sock_send_all. This used to call sock_send and drop its count,
 # so a short write (SO_SNDTIMEO, a signal) sent a TRUNCATED frame and returned 0 — the peer then
 # parsed the next frame's header out of this frame's missing payload. A failed frame leaves the
-# stream desynchronised; the caller must close the connection. CHANGELOG [6.6.8]
-fn ws_server_send_frame(ws, opcode, data, len): i64 {
+# stream desynchronised; the caller must close the connection. CHANGELOG [6.6.8], [6.7.19]
+fn _wss_send_frame2(ws, opcode, p1, l1, p2, l2): i64 {
     var fd = ws_server_fd(ws);
+    if (l1 < 0 || l2 < 0) { return 0 - 22; }
+    var len = l1 + l2;
+    if (_ws_control_too_long(opcode, len) == 1) { return 0 - 22; }
     var hdr[14];
     var pos = 0;
     store8(&hdr, 0x80 | (opcode & 0x0F));   # FIN=1
@@ -273,11 +357,23 @@ fn ws_server_send_frame(ws, opcode, data, len): i64 {
     }
     var hr = sock_send_all(fd, &hdr, pos);
     if (hr < 0) { return hr; }
-    if (len > 0) {
-        var dr = sock_send_all(fd, data, len);
+    if (l1 > 0) {
+        var dr = sock_send_all(fd, p1, l1);
         if (dr < 0) { return dr; }
     }
+    if (l2 > 0) {
+        var er = sock_send_all(fd, p2, l2);
+        if (er < 0) { return er; }
+    }
     return 0;
+}
+
+# Send a frame. Server-to-client frames are NOT masked per RFC 6455. Returns 0, -22 (EINVAL) with
+# nothing sent for a negative len or a control opcode (8-15 as `opcode & 0x0F` goes on the wire:
+# CLOSE, PING, PONG, the reserved ones) whose payload passes 125 bytes (RFC 6455 §5.5; 6.7.19),
+# or -errno when the frame could not be sent in full (the caller must then close the connection).
+fn ws_server_send_frame(ws, opcode, data, len): i64 {
+    return _wss_send_frame2(ws, opcode, data, len, 0, 0);
 }
 
 # ================================================================
@@ -290,8 +386,9 @@ const _WSS_CBUF = 128;
 
 # Block until a TEXT or BINARY data frame arrives. Handles ping/pong/close
 # transparently. Returns the payload as an alloc'd cstr (NUL-terminated for
-# text safety) on success, or 0 if the peer closed the connection, a frame broke a bound, or the
-# message could not be allocated.
+# text safety) on success, or 0 if the peer closed the connection, a frame broke a bound (a control
+# frame over 125 bytes or fragmented among them: RFC 6455 §5.5, refused by _wss_recv_header with
+# nothing answered, 6.7.19's a11), or the message could not be allocated.
 #
 # ⛔ CYRIUS-2026-0043 (6.7.18): every call on every thread read into ONE process-global 1 MiB
 # buffer (`_wss_recv_buf`), so two connections served on two threads (sandhi_server_run_pooled)
@@ -299,9 +396,10 @@ const _WSS_CBUF = 128;
 # connection's message echoed back in its PONG — through its own mask key, in plaintext. Each frame
 # now has a buffer of its own: a data frame is read straight into the allocation this call returns
 # (its exact length + 1), a control frame into this call's stack — RFC 6455 §5.5 caps a control
-# payload at 125 bytes, and a longer one now fails the call — and a frame with a reserved
-# non-control opcode (3-7) is drained through that stack buffer and dropped, as before. Nothing is
-# shared, and no 1 MiB is held for the process's life. CHANGELOG [6.7.18]
+# payload at 125 bytes, and a longer one fails the call (_wss_recv_header refuses it since
+# 6.7.19) — and a frame with a reserved non-control opcode (3-7) is drained through that stack
+# buffer and dropped, as before. Nothing is shared, and no 1 MiB is held for the process's life.
+# CHANGELOG [6.7.18]
 fn ws_server_recv(ws): i64 {
     var fd = ws_server_fd(ws);
     var h: i64[4];
@@ -312,7 +410,9 @@ fn ws_server_recv(ws): i64 {
         var n = load64(&h + 8);
 
         if (op >= 8) {
-            # A control frame: CLOSE, PING, PONG, or a reserved 0xB-0xF (dropped).
+            # A control frame: CLOSE, PING, PONG, or a reserved 0xB-0xF (dropped). _wss_recv_header
+            # refuses one over 125 bytes or fragmented (6.7.19); this arm is cbuf's own bound, so a
+            # regression there can never write a peer's payload past this call's stack buffer.
             if (n > 125) { return 0; }
             if (_wss_recv_payload(fd, &h, &cbuf, n) != 0) { return 0; }
             if (op == WS_OP_CLOSE) {
@@ -351,32 +451,41 @@ fn ws_server_send_text(ws, msg): i64 {
     return ws_server_send_frame(ws, WS_OP_TEXT, msg, strlen(msg));
 }
 
-# Send a BINARY frame. `data` is `len` bytes of arbitrary payload.
+# Send a BINARY frame. `data` is `len` bytes of arbitrary payload. Returns 0, -22 (EINVAL) with
+# nothing sent for a negative len (6.7.19), or -errno when the frame could not be sent in full.
 fn ws_server_send_binary(ws, data, len): i64 {
     return ws_server_send_frame(ws, WS_OP_BINARY, data, len);
 }
 
 # Send an empty PING frame. Peer is expected to reply with a PONG echoing
-# any (absent here) application data.
+# any (absent here) application data. Returns 0, or -errno when the frame could not be sent in
+# full. A ping WITH a payload is ws_server_send_frame(ws, WS_OP_PING, data, len): 125 bytes at most.
 fn ws_server_send_ping(ws): i64 {
     return ws_server_send_frame(ws, WS_OP_PING, "", 0);
 }
 
-# Send a PONG frame. When responding to a peer PING, echo the PING's payload.
+# Send a PONG frame. When responding to a peer PING, echo the PING's payload. Returns 0, -22
+# (EINVAL) with nothing sent when len is negative or passes 125 bytes (RFC 6455 §5.5's
+# control-frame limit; 6.7.19), or -errno when the frame could not be sent in full.
 fn ws_server_send_pong(ws, data, len): i64 {
     return ws_server_send_frame(ws, WS_OP_PONG, data, len);
 }
 
-# Send a Close frame with status code (e.g. 1000 = normal) and optional reason.
+# Send a Close frame with status code (e.g. 1000 = normal) and optional reason (a cstr, or 0).
+# Returns 0, -22 (EINVAL) with nothing sent when the reason passes 123 bytes (the 2-byte code and
+# the reason are one control-frame payload: 125 bytes at most, RFC 6455 §5.5; 6.7.19), or -errno
+# when the frame could not be sent in full.
+# ⛔ 6.7.19: it allocates nothing. The code and the reason were copied into a heap buffer of
+# 2 + strlen(reason) bytes on every call, never freed — every connection ws_server_close ended
+# kept it. The code is sent from this call's stack and the reason from where it lies, in one
+# frame. CHANGELOG [6.7.19]
 fn ws_server_send_close(ws, code, reason): i64 {
     var rlen = 0;
     if (reason != 0) { rlen = strlen(reason); }
-    var payload_buf = alloc(2 + rlen);
-    if (payload_buf == 0) { return 0 - 1; }
-    store8(payload_buf,     (code >> 8) & 0xFF);
-    store8(payload_buf + 1,  code       & 0xFF);
-    if (rlen > 0) { memcpy(payload_buf + 2, reason, rlen); }
-    return ws_server_send_frame(ws, WS_OP_CLOSE, payload_buf, 2 + rlen);
+    var cb[8];
+    store8(&cb,     (code >> 8) & 0xFF);
+    store8(&cb + 1,  code       & 0xFF);
+    return _wss_send_frame2(ws, WS_OP_CLOSE, &cb, 2, reason, rlen);
 }
 
 # Full close handshake + close the underlying socket.

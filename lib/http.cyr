@@ -7,7 +7,7 @@
 # reach any host). The request is at most _HTTP_REQ_CAP (2048) bytes; a longer one is refused as
 # a bad URL (CYRIUS-2026-0010). Every socket is closed with net.cyr's sock_close: on Windows it is a
 # Winsock SOCKET, which sys_close (CloseHandle there) does not close (6.6.11). Every call is bounded
-# by HTTP_IDLE_TIMEOUT_MS (5 s per wait) and HTTP_TIMEOUT_MS (30 s for the whole exchange) — 6.7.18,
+# by HTTP_IDLE_TIMEOUT_MS (5 s per wait) and HTTP_TIMEOUT_MS (30 s for the whole call) — 6.7.18,
 # CYRIUS-2026-0049; see their definitions.
 
 # v5.8.31: Result-returning *_r variant (`http_get_r`) for typed
@@ -174,11 +174,18 @@ fn _http_build_request(method, host, port, path): i64 {
 # /etc/hosts and /etc/resolv.conf and send a DNS datagram for its host before it was refused —
 # the three callers each open-coded build + resolve and two of them resolved first. One helper
 # now owns the order. CHANGELOG [6.6.9]
-fn _http_prepare(host, port, path, slot): i64 {
+# 6.7.22: `dl` is _http_deadline's clock value (0: none), and the lookup is over by then: a name whose
+# nameserver stays silent held a call past HTTP_TIMEOUT_MS. CHANGELOG [6.7.22]
+fn _http_prepare(host, port, path, slot, dl = 0): i64 {
     var req = _http_build_request("GET", host, port, path);
     if (req == 0) { return 1; }
     store64(slot, req);
-    var addr = net_resolve_ipv4(host);
+    var ms = 0 - 1;
+    if (dl != 0) {
+        ms = (dl - clock_now_ns()) / 1000000;
+        if (ms < 0) { ms = 0; }
+    }
+    var addr = net_resolve_ipv4_ms(host, ms);
     store64(slot + 8, addr);
     if (addr == 0 - 1) { return 2; }
     return 0;
@@ -186,16 +193,22 @@ fn _http_prepare(host, port, path, slot): i64 {
 
 # The http_get family's deadlines, in milliseconds (CYRIUS-2026-0049, 6.7.18). HTTP_IDLE_TIMEOUT_MS
 # bounds every wait — the connect, the request's send, and each read for the next bytes of the
-# response — and HTTP_TIMEOUT_MS the whole exchange, so a server that never answers ends the call
-# after 5 s and one that dribbles a byte at a time after 30 s. A call that runs out of either is a
-# failure (HTTP_ERROR, Err(HttpNetErr)), never a truncated response returned as complete. 0
-# disables that bound (both 0: the pre-6.7.18 behaviour, where a peer could hold the call for
+# response — and HTTP_TIMEOUT_MS the whole call, its name lookup included (6.7.22), so a server that
+# never answers ends the call after 5 s and one that dribbles a byte at a time after 30 s. A call
+# that runs out of either is a failure (HTTP_ERROR, Err(HttpNetErr)), never a truncated response
+# returned as complete. 0 disables that bound (both 0: the pre-6.7.18 behaviour, where a peer could hold the call for
 # ever). Read once per call: set them before calling, e.g. lower both when fetching untrusted URLs.
 # ⛔ WHY. The three calls connected and read with no deadline and kept the socket private, so a
 # server that accepted and stayed silent pinned the fetching thread for ever, with no way for the
 # caller to bound it — the client-side slowloris (the TLS stack's CYRIUS-2026-0017). CHANGELOG [6.7.18]
 var HTTP_IDLE_TIMEOUT_MS = 5000;
 var HTTP_TIMEOUT_MS = 30000;
+
+# The clock value (clock_now_ns) a call that starts now must be over by, or 0 for no such bound.
+fn _http_deadline(): i64 {
+    if (HTTP_TIMEOUT_MS <= 0) { return 0; }
+    return clock_now_ns() + HTTP_TIMEOUT_MS * 1000000;
+}
 
 # Milliseconds the next wait may take: the idle bound, cut to what is left of the whole-exchange
 # deadline `dl` (0 = none). 0 when the deadline has passed; -1 when neither bound is set.
@@ -212,13 +225,15 @@ fn _http_wait_ms(dl): i64 {
 }
 
 # Wait up to `ms` (> 0) for socket `fd` to be readable (`want_write` == 0) or writable. True ready
-# (an error or hang-up included: the next call reports it), false the time ran out. Where there is
-# no poll (agnos, cx) the socket's own timeout bounds the next call instead, and this answers true.
+# (an error or hang-up included: the next call reports it), false the time ran out. Where the wait
+# cannot be made (cx and an agnos kernel before 1.57.18 have none: -38; no memory or no epoll instance
+# for it: -12) the socket's own timeout bounds the next call instead, and this answers true.
+# ⛔ Every failed wait, not -38 alone: after a -12 the read was bounded by nothing. CHANGELOG [6.7.22]
 fn _http_wait(fd, want_write, ms): bool {
     var r = fd_wait_ready(fd, want_write, ms);
     while (r == 0 - 4) { r = fd_wait_ready(fd, want_write, ms); }   # EINTR: wait again
     if (r == 0) { return false; }
-    if (r == 0 - 38) {
+    if (r < 0) {
         if (want_write == 0) { sock_set_recv_timeout(fd, ms / 1000, (ms % 1000) * 1000); }
         else { sock_set_send_timeout(fd, ms / 1000, (ms % 1000) * 1000); }
     }
@@ -230,9 +245,7 @@ fn _http_wait(fd, want_write, ms): bool {
 # buffer): the read ends at EOF, at 64 KiB, or at a read error after the connect; (-1, 0) when
 # there is no socket, the connect or the send failed, or a deadline passed; (-2, 0) when the buffer
 # was refused. One body for http_get / http_get_r / http_get_a, which open-coded it three times.
-fn _http_exchange(a, addr, port, req): (i64, i64) {
-    var dl = 0;
-    if (HTTP_TIMEOUT_MS > 0) { dl = clock_now_ns() + HTTP_TIMEOUT_MS * 1000000; }
+fn _http_exchange(a, addr, port, req, dl): (i64, i64) {
     var fd_r_tag, fd_r = tcp_socket();
     if (is_err_result(fd_r_tag) == 1) { return (0 - 1, 0); }
     var fd = fd_r;
@@ -264,7 +277,7 @@ fn _http_exchange(a, addr, port, req): (i64, i64) {
         if (ms > 0 && !_http_wait(fd, 0, ms)) { sock_close(fd); return (0 - 1, 0); }
         var rd_r_tag, rd_r = sock_recv(fd, rbuf + total, 65536 - total);
         if (is_err_result(rd_r_tag) == 1) {
-            # Where the socket's own timeout bounded the read (no poll), its expiry (EAGAIN) is a
+            # Where the socket's own timeout bounded the read (no wait), its expiry (EAGAIN) is a
             # deadline that passed, not the end of the response.
             if (ms > 0 && (rd_r == _NET_EAGAIN || _http_wait_ms(dl) == 0)) { sock_close(fd); return (0 - 1, 0); }
             break;
@@ -364,9 +377,10 @@ fn _http_fetch(a, url): (i64, i64, i64) {
     if (parsed == 0) { return (1, 0, 0); }
     var port = load64(parsed + 8);
     var slot[16];
-    var prep = _http_prepare(load64(parsed), port, load64(parsed + 16), &slot);
+    var dl = _http_deadline();
+    var prep = _http_prepare(load64(parsed), port, load64(parsed + 16), &slot, dl);
     if (prep != 0) { return (prep, 0, 0); }
-    var total, rbuf = _http_exchange(a, load64(&slot + 8), port, load64(&slot));
+    var total, rbuf = _http_exchange(a, load64(&slot + 8), port, load64(&slot), dl);
     if (total == 0 - 2) { return (4, 0, 0); }
     if (total < 0) { return (3, 0, 0); }
     return (0, total, rbuf);

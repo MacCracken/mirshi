@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/it/supervisor_hardening.sh — 0.6.0 hardening: the SUPERVISOR's own
-# robustness against a hung / abusive agnos child. Two checks:
+# robustness against a hung / abusive agnos child. Three checks:
 #
 #   (1) supervisor-heap bound — a child that loops an emulated timer (uptime_ms#40)
 #       must NOT grow mirshi's heap without bound. The dispatcher used to alloc() a
@@ -18,6 +18,11 @@
 #       ("do not die with the child stuck"). A hung child is correct block-mirroring
 #       (the supervisor needs no internal watchdog — a watchdog would wrongly kill a
 #       legitimately long-running tool); the kernel reaps the child on tracer death.
+#
+#   (3) traced or not run (1.14.0) — an agnos ELF that nothing traces makes its numbers as Linux calls, and Linux
+#       open(2) passes the child's seccomp allowlist whatever --root says. The exec stops for mirshi by a SIGTRAP, so
+#       a launcher that blocks that signal must not hand the block on; and a child that cannot be traced, or cannot
+#       clear its signal mask, is refused with 126. Needs python3 (SKIPs without).
 #
 # Same same-uid ptrace requirements as the M0/M1/M2 integration tests (no extra
 # privilege on ubuntu-latest; in a container: --cap-add=SYS_PTRACE
@@ -92,5 +97,55 @@ else
     fi
 fi
 
+# --- (3) traced or not run: a program that would read a file outside --root by Linux numbers ---
+if command -v python3 >/dev/null 2>&1; then
+    mkdir "$sbox/root"; printf 'OUTSIDE\n' >"$sbox/secret"
+    # traced, 2 is getpid (1) and 0 is exit: it ends with 1. As Linux calls, 2 / 0 / 1 / 231 are open, read, write and
+    # exit_group: it prints the file and ends with 5.
+    cat > "$fix/escape.cyr" <<EOF
+include "lib/syscalls.cyr"
+var buf[8];
+fn main(): i64 {
+    var fd = syscall(2, "$sbox/secret", 0, 0);
+    var n = syscall(0, fd, &buf, 64);
+    syscall(1, 1, &buf, n);
+    syscall(231, 5);
+    return 0;
+}
+main();
+EOF
+    cyrius build --agnos "$fix/escape.cyr" "$fix/escape" >/dev/null 2>&1
+    cat > "$fix/launch.py" <<'PY'
+# launch.py block <signal> <command...>: run the command with that signal blocked
+# launch.py deny <Linux number> <command...>: run it under a seccomp filter that answers EPERM for that syscall
+import ctypes, os, signal, struct, sys
+what, nr, cmd = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
+if what == "block":
+    signal.pthread_sigmask(signal.SIG_BLOCK, {nr})
+else:
+    ins = [(0x20, 0, 0, 0), (0x15, 0, 1, nr), (0x06, 0, 0, 0x00050001), (0x06, 0, 0, 0x7FFF0000)]
+    code = ctypes.create_string_buffer(b"".join(struct.pack("=HBBI", *i) for i in ins))
+    prog = ctypes.create_string_buffer(struct.pack("=H6xQ", len(ins), ctypes.addressof(code)))
+    libc = ctypes.CDLL(None)
+    if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.prctl(22, 2, prog, 0, 0) != 0: sys.exit(99)
+os.execv(cmd[0], cmd)
+PY
+    traced() {   # traced <what> <want rc> <launcher args...>
+        local what="$1" want="$2" out rc; shift 2
+        set +e; out="$(timeout -k 5 30 "$@" "$mirshi" --root "$sbox/root" "$fix/escape" 2>&1)"; rc=$?; set -e
+        if [ "$rc" -eq "$want" ] && ! printf '%s' "$out" | grep -q OUTSIDE; then
+            echo "OK: traced-or-not-run — $what (rc=$rc)"
+        else
+            echo "FAIL: traced-or-not-run — $what: rc=$rc (want $want; 5 = it ran untraced) '$(printf '%s' "$out" | tail -1)'" >&2; fail=1
+        fi
+    }
+    traced "a plain launcher" 1 env
+    traced "a launcher that blocks SIGTRAP" 1 python3 "$fix/launch.py" block 5
+    traced "ptrace refused to the child" 126 python3 "$fix/launch.py" deny 101
+    traced "its signal mask cannot be cleared" 126 python3 "$fix/launch.py" deny 14
+else
+    echo "SKIP: traced-or-not-run — python3 not available"
+fi
+
 if [ "$fail" -ne 0 ]; then echo "supervisor-hardening: FAILED" >&2; exit 1; fi
-echo "OK: supervisor-hardening — heap bounded under emulate-storm + clean cleanup on terminate-mid-hang"
+echo "OK: supervisor-hardening — heap bounded under emulate-storm + clean cleanup on terminate-mid-hang + never untraced"

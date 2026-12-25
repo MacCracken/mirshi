@@ -1,0 +1,1047 @@
+# chrono_tz.cyr — local time: the zone TZ or /etc/localtime names, and the two conversions (6.7.23)
+# Usage: include "lib/chrono_tz.cyr"   (opt-in: lib/chrono.cyr is UTC and does not include it)
+#
+#   var tz = tz_load();                                  # once; 0 is UTC, and every call takes it
+#   var o: i64[3];                                       # {offset, isdst, abbr}
+#   tz_offset_at(tz, 1751328000, &o);                    # New York: -14400, 1, "EDT"
+#   var d: i64[6];                                       # {year, month, day, hour, min, sec}
+#   tz_date_at(tz, 1751328000, &d);                      # 2025-06-30 20:00:00
+#   var e = 0;
+#   var rc = tz_epoch_from_local(tz, 2025, 6, 30, 20, 0, 0, &e);    # 0, and e = 1751328000
+#
+# THE ZONE, in POSIX's order and as glibc reads it: TZ unset -> /etc/localtime; TZ empty -> UTC;
+# else, one leading ':' dropped, a TZif file — the path itself when absolute, or a name under
+# $TZDIR or /usr/share/zoneinfo — and, when no such file loads, a POSIX TZ string
+# ("EST5EDT,M3.2.0,M11.1.0", "<+0530>-5:30"). Anything else is UTC, and so is every host with no
+# zone data, so a caller needs no #ifdef. A string naming daylight time with no dates ("XST8XDT")
+# takes $TZDIR/posixrules' history, or the US rules without that file.
+# Per target:
+#   Windows  TZ unset is the SYSTEM zone, its rules asked per year of kernel32. There is no
+#            Area/City database: such a name is UTC unless TZDIR names one. An abbreviation is the
+#            system zone's long, localized name ("Pacific Standard Time"): Windows has no short one.
+#   agnos    no zone database: a POSIX string in TZ, or UTC.
+#   cx       as its host's files read through cxvm (a Windows host serves none: UTC or a string).
+#
+# LOCAL TO EPOCH. A local time that happens twice (the clock went back) is the FIRST of the two,
+# the earlier offset's; one the clock skipped is TZ_ERR_GAP, as GNU `touch -t` refuses it.
+#
+# A PRIVILEGED PROCESS (set-uid, set-gid, file capabilities) does not let its invoker choose what
+# it opens and parses: tz_load ignores TZ and TZDIR there and reads /etc/localtime. A spec the
+# program itself hands tz_load_spec keeps glibc's rule: no `../`, no file outside
+# /usr/share/zoneinfo but /etc/localtime.
+#
+# UNTRUSTED INPUT. TZ can name a FIFO, a device, a directory or a file the size of the disk. A
+# file is read only when it is a regular one of 1 to 65,536 bytes, opened non-blocking (open(2) on
+# a FIFO with no writer waits for ever), and whole. A TZif file's counts are checked against its
+# length before anything is read or allocated, in the `n > total - at` form, which cannot overflow.
+#
+# A zone is one block from the Allocator given, holds no pointer into its input and is never
+# written after it is made, so threads may share it. tz_free_a(a, tz) gives it back.
+#
+# The reader is the bayan fold's src/tz.cyr (bayan_tz_*), checked there against date(1) and
+# zdump(8) over every zone on a host; this adds the abbreviation, the local to epoch direction and
+# the Windows and cx zones. Known differences from glibc: text after a whole TZ string, or a rule
+# with no end date, is refused (UTC) where glibc keeps the part before it; a "right/" file's leap
+# seconds are skipped (27 s off it); past posixrules' last transition the string's own offsets hold.
+# issues/archived/2026-11-03-chrono-has-no-local-time.md, CHANGELOG [6.7.23]
+include "lib/syscalls.cyr"
+include "lib/alloc.cyr"
+include "lib/string.cyr"
+include "lib/io.cyr"
+include "lib/chrono.cyr"
+
+# tz_epoch_from_local's refusals.
+enum TzError {
+    TZ_ERR_INVALID = -1;    # a field out of range (Feb 30, a second 60), or no i64 epoch
+    TZ_ERR_GAP = -2;        # a time the zone's clock skipped when it went forward
+}
+
+const _CTZ_READ_CAP = 65536;
+const _CTZ_DIR = "/usr/share/zoneinfo";
+
+# A zone's header; the block goes on with the arrays it points to.
+#   +0 timecnt  +8 typecnt  +16 rulecnt
+#   +24 year of rule 0 when the rules are per-year ones (Windows), else 0
+#   +32 times  (i64 each, ascending)        +40 ttypes (a byte each: the type from that time on)
+#   +48 offs   (i64 each, seconds east)     +56 tinfo  (4 bytes each: isdst, isstd, isut, abbr index)
+#   +64 rules  (_CTZ_RULE each)             +72 chars  (the abbreviations, NUL-terminated)
+const _CTZ_ZONE = 80;
+
+# A rule:
+#   +0 std offset  +8 has daylight time  +16 dst offset     (seconds EAST of UTC)
+#   +24 the start date, +64 the end date: five words each,
+#       kind (1 = Jn, 2 = n, 3 = Mm.w.d, 4 = month and day), a, b, c, time of day
+#   +104 1 when the string named daylight time with no dates (the US rules were filled in)
+#   +112 std name  +120 dst name
+# While a string is parsed the names point into it, with their lengths at +128 and +136.
+const _CTZ_RULE = 128;
+const _CTZ_RULE_READ = 144;
+
+# Test-only seam: while 1, _ctz_privileged answers 1 (a set-id run needs a second group or root).
+var _ctz_secure_test = 0;
+
+fn _ctz_fdiv(a, b): i64 {
+    var q = a / b;
+    if (a % b < 0) { q = q - 1; }
+    return q;
+}
+
+# ---------------------------------------------------------------- POSIX TZ strings
+
+# A zone name ("EST" or "<+0530>") at s[pos..n): its address and length stored at `at` and at + 16,
+# the position after it returned, or -1. Between angle brackets POSIX allows letters, digits, `+`
+# and `-`; three characters or more either way.
+fn _ctz_name(s, n, pos, at): i64 {
+    if (pos >= n) { return 0 - 1; }
+    var quoted = 0;
+    if (load8(s + pos) == 60) { quoted = 1; }        # '<'
+    var b = pos + quoted;
+    var e = b;
+    while (e < n) {
+        var c = load8(s + e);
+        var ok = 0;
+        if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { ok = 1; }
+        if (quoted == 1) {
+            if ((c >= 48 && c <= 57) || c == 43 || c == 45) { ok = 1; }
+        }
+        if (ok == 0) { break; }
+        e = e + 1;
+    }
+    if (e - b < 3) { return 0 - 1; }
+    store64(at, s + b);
+    store64(at + 16, e - b);
+    if (quoted == 0) { return e; }
+    if (e >= n) { return 0 - 1; }
+    if (load8(s + e) != 62) { return 0 - 1; }        # '>'
+    return e + 1;
+}
+
+# [+-]hh[:mm[:ss]] at s[pos..n) as seconds stored at `out`: the position after it, or -1. Each
+# part is at most four digits (hours up to 167 are the TZif v3 extension for rule times). With
+# `offset` this is a UTC offset and not a rule time, so glibc's compute_offset applies: hours
+# stop at 24, minutes and seconds at 59. A ':' with no digit after it is refused.
+fn _ctz_hms(s, n, pos, out, offset): i64 {
+    var sign = 1;
+    if (pos < n) {
+        var c0 = load8(s + pos);
+        if (c0 == 45) { sign = 0 - 1; pos = pos + 1; }
+        elif (c0 == 43) { pos = pos + 1; }
+    }
+    var parts: i64[3];
+    parts[0] = 0;
+    parts[1] = 0;
+    parts[2] = 0;
+    var k = 0;
+    while (k < 3) {
+        var v = 0;
+        var digits = 0;
+        while (pos < n && digits < 4) {
+            var c = load8(s + pos);
+            if (c < 48 || c > 57) { break; }
+            v = v * 10 + (c - 48);
+            digits = digits + 1;
+            pos = pos + 1;
+        }
+        if (digits == 0) { return 0 - 1; }           # no hours, or nothing after a ':'
+        if (offset == 1) {
+            if (k == 0 && v > 24) { v = 24; }
+            if (k > 0 && v > 59) { v = 59; }
+        }
+        parts[k] = v;
+        k = k + 1;
+        if (k == 3 || pos >= n) { break; }
+        if (load8(s + pos) != 58) { break; }         # ':'
+        pos = pos + 1;
+    }
+    store64(out, sign * (parts[0] * 3600 + parts[1] * 60 + parts[2]));
+    return pos;
+}
+
+# An unsigned decimal in [lo, hi] at s[pos..n) stored at `out`: the position after it, or -1. The
+# value saturates past 999,999, so a long run of digits is out of range rather than wrapped into it.
+fn _ctz_uint(s, n, pos, out, lo, hi): i64 {
+    var v = 0;
+    var digits = 0;
+    while (pos < n) {
+        var c = load8(s + pos);
+        if (c < 48 || c > 57) { break; }
+        if (v < 1000000) { v = v * 10 + (c - 48); }
+        digits = digits + 1;
+        pos = pos + 1;
+    }
+    if (digits == 0 || v < lo || v > hi) { return 0 - 1; }
+    store64(out, v);
+    return pos;
+}
+
+# The position after the byte `c` at s[pos..n), or -1 when it is not there (or pos is -1 already).
+fn _ctz_lit(s, n, pos, c): i64 {
+    if (pos < 0 || pos >= n) { return 0 - 1; }
+    if (load8(s + pos) != c) { return 0 - 1; }
+    return pos + 1;
+}
+
+# One rule date ("Jn" | "n" | "Mm.w.d") with an optional "/time" into the five words at `blk`:
+# the position after it, or -1. POSIX's ranges, as glibc checks them.
+fn _ctz_date(s, n, pos, blk): i64 {
+    store64(blk + 32, 7200);                         # default 02:00:00
+    if (pos < 0 || pos >= n) { return 0 - 1; }
+    var c = load8(s + pos);
+    if (c == 77) {                                   # 'M'
+        store64(blk, 3);
+        pos = _ctz_uint(s, n, pos + 1, blk + 8, 1, 12);
+        pos = _ctz_lit(s, n, pos, 46);
+        if (pos < 0) { return 0 - 1; }
+        pos = _ctz_uint(s, n, pos, blk + 16, 1, 5);
+        pos = _ctz_lit(s, n, pos, 46);
+        if (pos < 0) { return 0 - 1; }
+        pos = _ctz_uint(s, n, pos, blk + 24, 0, 6);
+    } elif (c == 74) {                               # 'J'
+        store64(blk, 1);
+        pos = _ctz_uint(s, n, pos + 1, blk + 8, 1, 365);
+    } else {
+        store64(blk, 2);
+        pos = _ctz_uint(s, n, pos, blk + 8, 0, 365);
+    }
+    if (pos < 0) { return 0 - 1; }
+    if (pos < n && load8(s + pos) == 47) {           # '/'
+        pos = _ctz_hms(s, n, pos + 1, blk + 32, 0);
+    }
+    return pos;
+}
+
+# The POSIX TZ string s[0..n) into the _CTZ_RULE_READ bytes at r: 1, or 0 when it is not one.
+fn _ctz_rule_read(s, n, r): i64 {
+    if (s == 0 || n <= 0) { return 0; }
+    memset(r, 0, _CTZ_RULE_READ);
+    var off = 0;
+    var pos = _ctz_name(s, n, 0, r + 112);
+    if (pos < 0) { return 0; }
+    pos = _ctz_hms(s, n, pos, &off, 1);
+    if (pos < 0) { return 0; }
+    store64(r, 0 - off);                             # POSIX offsets are WEST
+    if (pos >= n) { return 1; }                      # no daylight time
+    pos = _ctz_name(s, n, pos, r + 120);
+    if (pos < 0) { return 0; }
+    store64(r + 8, 1);
+    store64(r + 16, load64(r) + 3600);               # default: standard time + 1 h
+    if (pos < n && load8(s + pos) != 44) {
+        pos = _ctz_hms(s, n, pos, &off, 1);
+        if (pos < 0) { return 0; }
+        store64(r + 16, 0 - off);
+    }
+    if (pos >= n) {                                  # no dates: see the header
+        _ctz_date("M3.2.0", 6, 0, r + 24);
+        _ctz_date("M11.1.0", 7, 0, r + 64);
+        store64(r + 104, 1);
+        return 1;
+    }
+    pos = _ctz_date(s, n, _ctz_lit(s, n, pos, 44), r + 24);
+    pos = _ctz_date(s, n, _ctz_lit(s, n, pos, 44), r + 64);
+    if (pos != n) { return 0; }
+    return 1;
+}
+
+# The bytes the two names of a rule just read take, each with its NUL.
+fn _ctz_names_size(r): i64 { return load64(r + 128) + load64(r + 136) + 2; }
+
+# The rule just read at r into a zone's rule zr, its names NUL-terminated at cp.
+fn _ctz_rule_put(zr, r, cp): i64 {
+    memcpy(zr, r, 112);
+    var k = 0;
+    while (k < 2) {
+        var len = load64(r + 128 + k * 8);
+        if (len > 0) { memcpy(cp, load64(r + 112 + k * 8), len); }
+        store8(cp + len, 0);
+        store64(zr + 112 + k * 8, cp);
+        cp = cp + len + 1;
+        k = k + 1;
+    }
+    return 0;
+}
+
+# The seconds from midnight of January 1 of year y to a rule date in that year, on the clock in
+# force before the change.
+fn _ctz_change(blk, y): i64 {
+    var kind = load64(blk);
+    var a = load64(blk + 8);
+    var doff = a;                                    # 2: n, February 29 counted
+    if (kind == 1) {                                 # Jn: never February 29
+        doff = a - 1;
+        if (a >= 60 && is_leap_year(y) == 1) { doff = a; }
+    }
+    if (kind >= 3) {
+        var first = _chrono_days_from_civil(y, a, 1);
+        var dom = load64(blk + 16);                  # 4: the day itself
+        if (kind == 3) {
+            var wd = (first + 4) - _ctz_fdiv(first + 4, 7) * 7;      # 1970-01-01 was a Thursday
+            dom = 1 + (load64(blk + 24) - wd + 7) % 7 + (dom - 1) * 7;
+            while (dom > _chrono_mlen(y, a)) { dom = dom - 7; }      # week 5 is the last one
+        }
+        doff = first - _chrono_days_from_civil(y, 1, 1) + dom - 1;
+    }
+    return doff * 86400 + load64(blk + 32);
+}
+
+# The answer {offset, isdst, abbr} a rule gives for `dst`.
+fn _ctz_rule_out(r, dst, out): i64 {
+    store64(out, load64(r + dst * 16));
+    store64(out + 8, dst);
+    store64(out + 16, load64(r + 112 + dst * 8));
+    return 0;
+}
+
+# 1 when `at` is in the daylight half of rule r, whose changes in the year are at `start` and `end_`
+# (all on one clock): a southern zone's half runs across the new year.
+fn _ctz_in_dst(at, start, end_): i64 {
+    if (start > end_) { return at < end_ || at >= start; }
+    return at >= start && at < end_;
+}
+
+# A POSIX rule's answer at t. The year is the UTC one and no year counts before 1970, both glibc's:
+# a bare string never applies a northern rule before 1970, and always a southern one; a TZif file's
+# own transitions cover those years. Everything is counted from the year's first day, so no i64 t
+# overflows.
+fn _ctz_posix_at(r, t, out): i64 {
+    if (load64(r + 8) == 0) { return _ctz_rule_out(r, 0, out); }
+    var day = _ctz_fdiv(t, 86400);
+    var c: i64[3];
+    _chrono_civil_from_days(day, &c);
+    var at = t;
+    if (c[0] > 1970) { at = t - _chrono_days_from_civil(c[0], 1, 1) * 86400; }
+    var start = _ctz_change(r + 24, c[0]) - load64(r);
+    var end_ = _ctz_change(r + 64, c[0]) - load64(r + 16);
+    return _ctz_rule_out(r, _ctz_in_dst(at, start, end_), out);
+}
+
+# ---------------------------------------------------------------- zones
+
+# An empty zone of these counts through `a`, its arrays in place and its abbreviations' `charlen`
+# bytes last; 0 when the allocation is refused.
+fn _ctz_zone_a(a, timecnt, typecnt, rulecnt, charlen): i64 {
+    var size = _CTZ_ZONE + timecnt * 9 + typecnt * 12 + rulecnt * _CTZ_RULE + charlen;
+    var z = alloc_via(a, size);
+    if (z == 0) { return 0; }
+    memset(z, 0, size);
+    store64(z, timecnt);
+    store64(z + 8, typecnt);
+    store64(z + 16, rulecnt);
+    var p = z + _CTZ_ZONE;                           # the 8-byte arrays first
+    store64(z + 32, p);
+    p = p + timecnt * 8;
+    store64(z + 48, p);
+    p = p + typecnt * 8;
+    store64(z + 64, p);
+    p = p + rulecnt * _CTZ_RULE;
+    store64(z + 56, p);
+    p = p + typecnt * 4;
+    store64(z + 40, p);
+    store64(z + 72, p + timecnt);
+    return z;
+}
+
+# A zone that is the rule just read at r and nothing else, through `a`; 0 when refused.
+fn _ctz_rule_zone_a(a, r): i64 {
+    var z = _ctz_zone_a(a, 0, 0, 1, _ctz_names_size(r));
+    if (z == 0) { return 0; }
+    _ctz_rule_put(load64(z + 64), r, load64(z + 72));
+    return z;
+}
+
+# 32 bits big-endian from p, as a non-negative i64.
+fn _ctz_be32(p): i64 {
+    return (load8(p) << 24) | (load8(p + 1) << 16) | (load8(p + 2) << 8) | load8(p + 3);
+}
+
+fn _ctz_be32s(p): i64 {
+    var v = _ctz_be32(p);
+    if (v >= 2147483648) { v = v - 4294967296; }
+    return v;
+}
+
+# The size of the data block after the 44-byte header at h, for `tsz`-byte times. Each count is
+# below 2^32 and each factor at most 12, so the sum stays below 2^37: no overflow.
+fn _ctz_body(h, tsz): i64 {
+    var per = _ctz_be32(h + 32) * (tsz + 1) + _ctz_be32(h + 28) * (tsz + 4) + _ctz_be32(h + 36) * 6;
+    return per + _ctz_be32(h + 40) + _ctz_be32(h + 24) + _ctz_be32(h + 20);
+}
+
+# 1 when every transition names a type the file has, and every type an isdst of 0 or 1 (as glibc
+# requires; the posixrules shift uses it as an index) and an abbreviation inside the table.
+fn _ctz_types_ok(idx, timecnt, types, typecnt, charcnt): i64 {
+    var i = 0;
+    while (i < timecnt) {
+        if (load8(idx + i) >= typecnt) { return 0; }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < typecnt) {
+        if (load8(types + i * 6 + 4) > 1) { return 0; }
+        if (load8(types + i * 6 + 5) >= charcnt) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# The footer "\n<TZ string>\n" at f[0..n) as a rule at r: 1, or 0 when there is none.
+fn _ctz_footer(f, n, r): i64 {
+    if (n < 2) { return 0; }
+    if (load8(f) != 10) { return 0; }
+    var e = 1;
+    while (e < n && load8(f + e) != 10) { e = e + 1; }
+    return _ctz_rule_read(f + 1, e - 1, r);
+}
+
+# The TZif file (RFC 9636, versions 1 to 4) b[0..n) as a zone through `a`: 0 when it is not a usable
+# one, -1 when the allocation is refused. Every check on the bytes comes before the allocation.
+fn _ctz_tzif_a(a, b, n): i64 {
+    if (b == 0 || n < 44) { return 0; }
+    if (memeq(b, "TZif", 4) == 0) { return 0; }
+    var h = b;
+    var left = n;                                    # the bytes from h to the end
+    var tsz = 4;
+    if (load8(b + 4) >= 50) {                        # '2' or later: the 64-bit block follows
+        var v1 = _ctz_body(b, 4);
+        if (v1 > n - 88) { return 0; }
+        h = b + 44 + v1;
+        left = n - 44 - v1;
+        if (memeq(h, "TZif", 4) == 0) { return 0; }
+        tsz = 8;
+    }
+    var body = _ctz_body(h, tsz);
+    if (body > left - 44) { return 0; }
+    var isut = _ctz_be32(h + 20);
+    var isstd = _ctz_be32(h + 24);
+    var timecnt = _ctz_be32(h + 32);
+    var typecnt = _ctz_be32(h + 36);
+    var charcnt = _ctz_be32(h + 40);
+    var p = h + 44;
+    var idx = p + timecnt * tsz;
+    var types = idx + timecnt;
+    var chars = types + typecnt * 6;
+    if (typecnt == 0) { return 0; }
+    if (_ctz_types_ok(idx, timecnt, types, typecnt, charcnt) == 0) { return 0; }
+    var r[_CTZ_RULE_READ];
+    var rulecnt = 0;
+    var namelen = 0;
+    if (tsz == 8) { rulecnt = _ctz_footer(p + body, left - 44 - body, &r); }
+    if (rulecnt == 1) { namelen = _ctz_names_size(&r); }
+    var z = _ctz_zone_a(a, timecnt, typecnt, rulecnt, charcnt + 1 + namelen);
+    if (z == 0) { return 0 - 1; }
+    var i = 0;
+    while (i < timecnt) {
+        var t = _ctz_be32s(p + i * tsz);
+        if (tsz == 8) { t = (t << 32) | _ctz_be32(p + i * 8 + 4); }
+        store64(load64(z + 32) + i * 8, t);
+        i = i + 1;
+    }
+    memcpy(load64(z + 40), idx, timecnt);
+    # Standard/wall and UT/local indicators, one per type (0 when absent): only the posixrules shift
+    # reads them.
+    var ind = chars + charcnt + _ctz_be32(h + 28) * (tsz + 4);
+    i = 0;
+    while (i < typecnt) {
+        store64(load64(z + 48) + i * 8, _ctz_be32s(types + i * 6));
+        var ti = load64(z + 56) + i * 4;
+        store8(ti, load8(types + i * 6 + 4));
+        if (i < isstd) { store8(ti + 1, load8(ind + i)); }
+        if (i < isut) { store8(ti + 2, load8(ind + isstd + i)); }
+        store8(ti + 3, load8(types + i * 6 + 5));
+        i = i + 1;
+    }
+    var zc = load64(z + 72);
+    memcpy(zc, chars, charcnt);                      # and a NUL, whatever the file ends with
+    if (rulecnt == 1) { _ctz_rule_put(load64(z + 64), &r, zc + charcnt + 1); }
+    return z;
+}
+
+# The answer type `ty` of zone z gives.
+fn _ctz_type_out(z, ty, out): i64 {
+    var ti = load64(z + 56) + ty * 4;
+    store64(out, load64(load64(z + 48) + ty * 8));
+    store64(out + 8, load8(ti));
+    store64(out + 16, load64(z + 72) + load8(ti + 3));
+    return 0;
+}
+
+# The answer of a TZif or POSIX zone at t: past the last transition the rule when there is one;
+# before the first, the first type that is not daylight time, else type 0 (glibc's choice).
+fn _ctz_find(z, t, out): i64 {
+    var n = load64(z);
+    var times = load64(z + 32);
+    if (load64(z + 16) != 0) {
+        if (n == 0) { return _ctz_posix_at(load64(z + 64), t, out); }
+        if (t >= load64(times + (n - 1) * 8)) { return _ctz_posix_at(load64(z + 64), t, out); }
+    }
+    if (n > 0) {
+        if (t >= load64(times)) {
+            var lo = 0;
+            var hi = n - 1;
+            while (lo < hi) {
+                var mid = (lo + hi + 1) / 2;
+                if (load64(times + mid * 8) <= t) { lo = mid; } else { hi = mid - 1; }
+            }
+            return _ctz_type_out(z, load8(load64(z + 40) + lo), out);
+        }
+    }
+    var k = 0;
+    while (k < load64(z + 8)) {
+        if (load8(load64(z + 56) + k * 4) == 0) { return _ctz_type_out(z, k, out); }
+        k = k + 1;
+    }
+    return _ctz_type_out(z, 0, out);
+}
+
+# ---------------------------------------------------------------- Windows: the system zone
+
+#ifdef CYRIUS_TARGET_WIN
+# kernel32's and kernelbase's time-zone calls have no PE reroute: GetModuleHandleA / GetProcAddress
+# (0xF013 / 0xF014) and callptr, lib/net.cyr's `sendto` shape. 0 when the DLL has no such export.
+fn _ctz_win_fn(dll, name): i64 {
+    var m = syscall(0xF013, dll);
+    if (m == 0) { return 0; }
+    return syscall(0xF014, m, name);
+}
+
+fn _ctz_win_s32(p): i64 {
+    var v = load32(p);
+    if (v >= 2147483648) { v = v - 4294967296; }
+    return v;
+}
+
+# The SYSTEMTIME change date at st as a rule date at blk. A wYear of 0 is month / week / weekday,
+# any other the month and day themselves. The last millisecond of a day, which Windows writes for
+# midnight, is the next second.
+fn _ctz_win_date(st, blk): i64 {
+    store64(blk, 3);
+    if (load16(st) != 0) { store64(blk, 4); }
+    store64(blk + 8, load16(st + 2));
+    store64(blk + 16, load16(st + 6));
+    store64(blk + 24, load16(st + 4));
+    var sec = load16(st + 8) * 3600 + load16(st + 10) * 60 + load16(st + 12);
+    if (load16(st + 14) != 0) { sec = sec + 1; }
+    store64(blk + 32, sec);
+    return 0;
+}
+
+# The TIME_ZONE_INFORMATION at ti (one year's) as the rule at r, its names the zone's.
+fn _ctz_win_rule(ti, r, stdname, dstname): i64 {
+    var bias = _ctz_win_s32(ti);                     # minutes WEST
+    store64(r, 0 - (bias + _ctz_win_s32(ti + 84)) * 60);
+    store64(r + 16, 0 - (bias + _ctz_win_s32(ti + 168)) * 60);
+    if (load16(ti + 70) != 0 && load16(ti + 154) != 0) { store64(r + 8, 1); }
+    _ctz_win_date(ti + 152, r + 24);
+    _ctz_win_date(ti + 68, r + 64);
+    store64(r + 112, stdname);
+    store64(r + 120, dstname);
+    return 0;
+}
+
+# A WCHAR[32] name as UTF-8 at d (at most 97 bytes, its NUL included): the offset after the NUL.
+fn _ctz_win_name(w, d): i64 {
+    var n = 0;
+    while (n < 32 && _win_wget(w, n) != 0) { n = n + 1; }
+    var o = 0;
+    var i = 0;
+    while (i < n) {
+        var cp = _win_wget(w, i);
+        if (_win_wpair(w, i, n) == 1) {
+            i = i + 1;
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (_win_wget(w, i) - 0xDC00);
+        }
+        o = _win_put_u8(d, o, cp);
+        i = i + 1;
+    }
+    store8(d + o, 0);
+    return o + 1;
+}
+
+# The zone the DYNAMIC_TIME_ZONE_INFORMATION at dt names, through `a`, or 0: one rule for each year
+# its registry entry changes. Each year asked costs a registry read (80 us on a Windows 11 box), so
+# the years are asked here, once, and never in a lookup. With DynamicDaylightTimeDisabled (the
+# user turned automatic daylight time off) dt's own fields are the one rule of every year.
+fn _ctz_win_zone_a(a, dt): i64 {
+    var peryear = _ctz_win_fn("kernel32.dll", "GetTimeZoneInformationForYear");
+    var years = _ctz_win_fn("kernelbase.dll", "GetDynamicTimeZoneInformationEffectiveYears");
+    if (load8(dt + 428) != 0) { peryear = 0; }
+    var y0 = 2025;                                   # a zone that never changed: any year
+    var y1 = 2025;
+    if (peryear != 0) {
+        if (years != 0) {
+            var f[8];
+            var l[8];
+            if ((callptr(years, dt, &f, &l) & 0xFFFFFFFF) == 0) { y0 = load32(&f); y1 = load32(&l); }
+        } else {                                     # before Windows 8
+            y0 = 2000;
+            y1 = 2037;
+        }
+    }
+    if (y1 < y0 || y1 - y0 > 400) { y1 = y0; }
+    var z = _ctz_zone_a(a, 0, 0, y1 - y0 + 1, 194);
+    if (z == 0) { return 0; }
+    store64(z + 24, y0);
+    var stdname = load64(z + 72);
+    var dstname = stdname + _ctz_win_name(dt + 4, stdname);
+    _ctz_win_name(dt + 88, dstname);
+    var ti[176];
+    var y = y0;
+    while (y <= y1) {
+        var ok = 0;
+        if (peryear != 0) { ok = callptr(peryear, y, dt, &ti) & 0xFFFFFFFF; }
+        if (ok == 0) { memcpy(&ti, dt, 172); }       # its own fields: the rule now in force
+        _ctz_win_rule(&ti, load64(z + 64) + (y - y0) * _CTZ_RULE, stdname, dstname);
+        y = y + 1;
+    }
+    return z;
+}
+
+# The system zone through `a`, or 0.
+fn _ctz_win_local_a(a): i64 {
+    var get = _ctz_win_fn("kernel32.dll", "GetDynamicTimeZoneInformation");
+    if (get == 0) { return 0; }
+    var dt[440];
+    memset(&dt, 0, 440);
+    if ((callptr(get, &dt) & 0xFFFFFFFF) == 0xFFFFFFFF) { return 0; }   # TIME_ZONE_ID_INVALID
+    return _ctz_win_zone_a(a, &dt);
+}
+#endif
+
+# Year y's rule in a per-year zone, the first and the last one standing for the years before and
+# after; its two changes, in seconds from January 1 of y in UTC, are stored at ch and ch + 8. A change
+# dated the first week of January at 00:00 is how Windows writes "from the start of the year", whatever
+# weekday it names, so it comes before every instant of that year.
+fn _ctz_year_rule(z, y, ch): i64 {
+    var k = y - load64(z + 24);
+    if (k < 0) { k = 0; }
+    if (k >= load64(z + 16)) { k = load64(z + 16) - 1; }
+    var r = load64(z + 64) + k * _CTZ_RULE;
+    store64(ch, 0);
+    store64(ch + 8, 0);
+    if (load64(r + 8) == 0) { return r; }
+    k = 0;
+    while (k < 2) {
+        var blk = r + 24 + k * 40;
+        var at = _ctz_change(blk, y) - load64(r + k * 16);
+        if (load64(blk + 8) == 1 && load64(blk + 16) == 1 && load64(blk + 32) == 0) { at = 0 - 1000000000; }
+        store64(ch + k * 8, at);
+        k = k + 1;
+    }
+    return r;
+}
+
+# When year y begins in a per-year zone: January 1, 00:00 on the clock the year before ended with.
+fn _ctz_year_begin(z, y): i64 {
+    var ch: i64[2];
+    var r = _ctz_year_rule(z, y - 1, &ch);
+    var off = load64(r);
+    if (ch[0] > ch[1]) { off = load64(r + 16); }     # its daylight half runs across the new year
+    return _chrono_days_from_civil(y, 1, 1) * 86400 - off;
+}
+
+# The answer of a per-year zone at t: Windows' own (SystemTimeToTzSpecificLocalTimeEx), each year's
+# rule from that year's local beginning.
+fn _ctz_years_at(z, t, out): i64 {
+    var c: i64[3];
+    var ch: i64[2];
+    _chrono_civil_from_days(_ctz_fdiv(t, 86400), &c);
+    var y = c[0];
+    if (t - _ctz_year_begin(z, y) < 0) { y = y - 1; }
+    elif (t - _ctz_year_begin(z, y + 1) >= 0) { y = y + 1; }
+    var r = _ctz_year_rule(z, y, &ch);
+    if (load64(r + 8) == 0) { return _ctz_rule_out(r, 0, out); }
+    var at = t - _chrono_days_from_civil(y, 1, 1) * 86400;
+    return _ctz_rule_out(r, _ctz_in_dst(at, ch[0], ch[1]), out);
+}
+
+# ---------------------------------------------------------------- files
+
+# 1 when the process runs with more than its invoker's rights, whose environment it may not trust:
+# the kernel's AT_SECURE (Linux; file capabilities and a restored uid too), or a real id that is not
+# the effective one. auxv_get answers 0 when no vector can be read, so the ids are asked as well.
+fn _ctz_privileged(): i64 {
+    if (_ctz_secure_test == 1) { return 1; }
+    #ifdef CYRIUS_TARGET_LINUX
+    if (auxv_get(23) != 0) { return 1; }
+    if (sys_getuid() != sys_geteuid()) { return 1; }
+    if (sys_getgid() != sys_getegid()) { return 1; }
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    if (sys_getuid() != sys_geteuid()) { return 1; }
+    if (sys_getgid() != sys_getegid()) { return 1; }
+    #endif
+    return 0;
+}
+
+# 1 when the spec is a path of its own, not a name under the zone directory.
+fn _ctz_absolute(s): i64 {
+    if (load8(s) == 47) { return 1; }
+    #ifdef CYRIUS_TARGET_WIN
+    if (load8(s) == 92) { return 1; }                # '\'
+    var c = load8(s) | 32;
+    if (c >= 97 && c <= 122 && load8(s + 1) == 58) { return 1; }     # X:
+    #endif
+    return 0;
+}
+
+# 1 when a privileged process may read the file `spec` (not empty) names: glibc's test
+# (time/tzfile.c), the default file, or one under the default directory with no `../`.
+fn _ctz_trusted(spec): i64 {
+    var n = strlen(spec);
+    var i = 0;
+    while (i + 3 <= n) {
+        if (memeq(spec + i, "../", 3) == 1) { return 0; }
+        i = i + 1;
+    }
+    if (_ctz_absolute(spec) == 0) { return 1; }
+    if (streq(spec, "/etc/localtime") == 1) { return 1; }
+    if (n < 20) { return 0; }
+    return memeq(spec, "/usr/share/zoneinfo/", 20);
+}
+
+# The directory zone names are under, or 0 for none: $TZDIR (not in a privileged process), else the
+# system's. Windows has no default: the path would be one on the current drive, which any local user
+# can create.
+fn _ctz_dir(): i64 {
+    if (_ctz_privileged() == 0) {
+        var dir = getenv("TZDIR");
+        if (dir != 0) {
+            if (load8(dir) != 0) { return dir; }
+        }
+    }
+    #ifdef CYRIUS_TARGET_WIN
+    return 0;
+    #endif
+    #ifndef CYRIUS_TARGET_WIN
+    return _CTZ_DIR;
+    #endif
+}
+
+# 1 when the path's own stat does not rule it out, so that a device or a FIFO is never opened at
+# all. Windows, and a cx guest there, have no stat: the open file decides alone.
+fn _ctz_stat_ok(path): i64 {
+    #ifndef CYRIUS_TARGET_WIN
+    var st[144];
+    var rc = xstat(path, &st);
+    #ifdef CYRIUS_TARGET_CX
+    if (rc == 0 - 38) { return 1; }
+    #endif
+    if (rc < 0) { return 0; }
+    if ((load32(&st + STAT_MODE) & 0xF000) != 0x8000) { return 0; }  # S_IFREG
+    #endif
+    return 1;
+}
+
+fn _ctz_open(path): i64 {
+    var fl = 0;                                      # O_RDONLY
+    #ifdef CYRIUS_TARGET_LINUX
+    fl = O_NONBLOCK | O_CLOEXEC;
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    fl = O_NONBLOCK | O_CLOEXEC;
+    #endif
+    #ifdef CYRIUS_TARGET_CX
+    fl = O_NONBLOCK | O_CLOEXEC;
+    #endif
+    return file_open(path, fl, 0);
+}
+
+# The size of the open file fd, or -1 when it is not a regular one: another file can have taken the
+# path since its stat. cx, agnos and Windows have no fstat, and there the seek answers: a pipe or a
+# console refuses it, and a device's end is 0.
+fn _ctz_fd_size(fd): i64 {
+    #ifdef CYRIUS_TARGET_LINUX
+    return _ctz_fstat_size(fd);
+    #endif
+    #ifdef CYRIUS_TARGET_MACOS
+    return _ctz_fstat_size(fd);
+    #endif
+    var end_ = xlseek(fd, 0, 2);
+    if (end_ <= 0) { return 0 - 1; }
+    if (xlseek(fd, 0, 0) != 0) { return 0 - 1; }
+    return end_;
+}
+
+#ifndef CYRIUS_TARGET_WIN
+fn _ctz_fstat_size(fd): i64 {
+    var st[144];
+    if (sys_fstat(fd, &st) < 0) { return 0 - 1; }
+    if ((load32(&st + STAT_MODE) & 0xF000) != 0x8000) { return 0 - 1; }
+    return load64(&st + STAT_SIZE);
+}
+#endif
+
+# The file at `path` in a fresh buffer through `a`, its length stored at out_len: 0 when it is
+# absent, not regular, empty, larger than _CTZ_READ_CAP or shorter than its size said (nothing is
+# cut), -1 when the buffer is refused.
+fn _ctz_slurp_a(a, path, out_len): i64 {
+    if (_ctz_stat_ok(path) == 0) { return 0; }
+    var fd = _ctz_open(path);
+    if (fd < 0) { return 0; }
+    var size = _ctz_fd_size(fd);
+    if (size <= 0 || size > _CTZ_READ_CAP) { file_close(fd); return 0; }
+    var buf = alloc_via(a, size);
+    if (buf == 0) { file_close(fd); return 0 - 1; }
+    var got = 0;
+    while (got < size) {
+        var n = file_read(fd, buf + got, size - got);
+        if (n <= 0) { break; }
+        got = got + n;
+    }
+    file_close(fd);
+    if (got < size) { free_via(a, buf); return 0; }
+    store64(out_len, size);
+    return buf;
+}
+
+# The TZif file at `path` as a zone through `a`: 0 when there is no usable one, -1 when an allocation
+# is refused.
+fn _ctz_file_a(a, path): i64 {
+    var n = 0;
+    var b = _ctz_slurp_a(a, path, &n);
+    if (b == 0 || b == 0 - 1) { return b; }
+    var z = _ctz_tzif_a(a, b, n);
+    free_via(a, b);
+    return z;
+}
+
+# The zone file `name` under the zone directory, _ctz_file_a's answers.
+fn _ctz_named_a(a, name): i64 {
+    var dir = _ctz_dir();
+    if (dir == 0) { return 0; }
+    var dl = strlen(dir);
+    var nl = strlen(name);
+    var path = alloc_via(a, dl + nl + 2);
+    if (path == 0) { return 0 - 1; }
+    memcpy(path, dir, dl);
+    store8(path + dl, 47);
+    memcpy(path + dl + 1, name, nl + 1);
+    var z = _ctz_file_a(a, path);
+    free_via(a, path);
+    return z;
+}
+
+# A string naming daylight time with no dates, the rule just read at r: glibc's __tzfile_default,
+# whose only purpose is to agree with `date`. It borrows $TZDIR/posixrules' transitions (normally New
+# York's) and shifts each onto the string's offsets:
+#   * one the file marks UT: unshifted;
+#   * a wall-clock one made while daylight time is in force: + dstoff (glibc's rule_dstoff is never
+#     set from a file that has transitions, so it subtracts 0);
+#   * any other: + stdoff - rule_stdoff, the offset of the last standard-time transition's type.
+# 0 when there is no usable posixrules, which leaves the caller the US rules; -1 when an allocation
+# is refused, which is no reason to answer with another rule's dates.
+fn _ctz_posixrules_a(a, r): i64 {
+    var pz = _ctz_named_a(a, "posixrules");
+    if (pz == 0 || pz == 0 - 1) { return pz; }
+    if (load64(pz + 8) < 2) { tz_free_a(a, pz); return 0; }
+    var n = load64(pz);
+    var info = load64(pz + 56);
+    var rule_std = 0;
+    var i = n - 1;
+    while (i >= 0) {
+        var kt = load8(load64(pz + 40) + i);
+        if (load8(info + kt * 4) == 0) { rule_std = load64(load64(pz + 48) + kt * 8); break; }
+        i = i - 1;
+    }
+    var rulecnt = 0;                                 # its footer's dates, the string's offsets and names
+    if (load64(pz + 16) == 1) { rulecnt = load64(load64(pz + 64) + 8); }
+    var z = _ctz_zone_a(a, n, 2, rulecnt, _ctz_names_size(r));
+    if (z == 0) { tz_free_a(a, pz); return 0 - 1; }
+    var zr[_CTZ_RULE];
+    _ctz_rule_put(&zr, r, load64(z + 72));
+    if (rulecnt == 1) {
+        memcpy(&zr + 24, load64(pz + 64) + 24, 80);
+        memcpy(load64(z + 64), &zr, _CTZ_RULE);
+    }
+    var stdoff = load64(r);
+    var dstoff = load64(r + 16);
+    store64(load64(z + 48), stdoff);
+    store64(load64(z + 48) + 8, dstoff);
+    var zi = load64(z + 56);
+    store8(zi + 4, 1);
+    store8(zi + 7, load64(r + 128) + 1);             # the dst name follows the std one
+    var isdst = 0;
+    i = 0;
+    while (i < n) {
+        var ti = info + load8(load64(pz + 40) + i) * 4;
+        var delta = stdoff - rule_std;
+        if (load8(ti + 2) != 0) { delta = 0; }
+        elif (isdst == 1 && load8(ti + 1) == 0) { delta = dstoff; }
+        store64(load64(z + 32) + i * 8, load64(load64(pz + 32) + i * 8) + delta);
+        isdst = load8(ti);
+        store8(load64(z + 40) + i, isdst);
+        i = i + 1;
+    }
+    tz_free_a(a, pz);
+    return z;
+}
+
+# ---------------------------------------------------------------- the API
+
+# The zone the process's TZ names, or the system's when TZ is unset, through `a`: read once, at
+# start. 0 is UTC, which every other call takes, and the answer when nothing usable is named or an
+# allocation is refused. (getenv copies TZ's and TZDIR's values to the default heap, not to `a`.)
+fn tz_load_a(a): i64 {
+    if (_ctz_privileged() == 1) { return tz_load_spec_a(a, 0); }
+    return tz_load_spec_a(a, getenv("TZ"));
+}
+
+# tz_load_a on the default allocator.
+fn tz_load(): i64 { return tz_load_a(default_alloc()); }
+
+# The zone the TZ value `spec` (a C string; 0 = TZ unset) names, through `a`; 0 is UTC. For a zone
+# the program chose itself: "Europe/Paris", "/path/to/a.tzif", "EST5EDT,M3.2.0,M11.1.0".
+fn tz_load_spec_a(a, spec): i64 {
+    var z = 0;
+    if (spec == 0) {
+        #ifdef CYRIUS_TARGET_WIN
+        return _ctz_win_local_a(a);
+        #endif
+        #ifndef CYRIUS_TARGET_WIN
+        z = _ctz_file_a(a, "/etc/localtime");
+        if (z == 0 - 1) { return 0; }
+        return z;
+        #endif
+    }
+    var s = spec;
+    if (load8(s) == 58) { s = s + 1; }               # ':'
+    if (load8(s) == 0) { return 0; }
+    var may = 1;
+    if (_ctz_privileged() == 1) { may = _ctz_trusted(s); }
+    if (may == 1) {
+        if (_ctz_absolute(s) == 1) { z = _ctz_file_a(a, s); }
+        else { z = _ctz_named_a(a, s); }
+    }
+    if (z == 0 - 1) { return 0; }
+    if (z != 0) { return z; }
+    var r[_CTZ_RULE_READ];
+    if (_ctz_rule_read(s, strlen(s), &r) == 0) { return 0; }
+    if (load64(&r + 104) == 1) {
+        z = _ctz_posixrules_a(a, &r);
+        if (z == 0 - 1) { return 0; }
+        if (z != 0) { return z; }
+    }
+    return _ctz_rule_zone_a(a, &r);
+}
+
+# tz_load_spec_a on the default allocator.
+fn tz_load_spec(spec): i64 { return tz_load_spec_a(default_alloc(), spec); }
+
+# The `len` bytes of a TZif file at buf as a zone through `a`, or 0 when they are not a usable one or
+# the allocation is refused. Reads no file and no environment; buf may be freed afterwards.
+fn tz_parse_tzif_a(a, buf, len): i64 {
+    var z = _ctz_tzif_a(a, buf, len);
+    if (z == 0 - 1) { return 0; }
+    return z;
+}
+
+# tz_parse_tzif_a on the default allocator.
+fn tz_parse_tzif(buf, len): i64 { return tz_parse_tzif_a(default_alloc(), buf, len); }
+
+# The POSIX TZ string s[0..len) (no leading ':') as a zone through `a`, or 0. One naming daylight
+# time with no dates takes the US rules, M3.2.0 and M11.1.0. Reads no file and no environment.
+fn tz_parse_posix_a(a, s, len): i64 {
+    var r[_CTZ_RULE_READ];
+    if (_ctz_rule_read(s, len, &r) == 0) { return 0; }
+    return _ctz_rule_zone_a(a, &r);
+}
+
+# tz_parse_posix_a on the default allocator.
+fn tz_parse_posix(s, len): i64 { return tz_parse_posix_a(default_alloc(), s, len); }
+
+# Give the zone `tz` back to the Allocator that made it (0 is a no-op). Its abbreviations go with it.
+fn tz_free_a(a, tz): i64 {
+    if (tz != 0) { free_via(a, tz); }
+    return 0;
+}
+
+# What zone `tz` says at the UTC instant `epoch` (any i64 of seconds), in the 24 bytes at `out`: the
+# offset in seconds east of UTC, 1 when daylight time is in force (else 0), and the abbreviation, a
+# C string that lives as long as the zone. UTC (tz 0) is 0, 0, "UTC". Returns 0.
+fn tz_offset_at(tz, epoch, out): i64 {
+    if (tz == 0) {
+        store64(out, 0);
+        store64(out + 8, 0);
+        store64(out + 16, "UTC");
+        return 0;
+    }
+    if (load64(tz + 24) != 0) { return _ctz_years_at(tz, epoch, out); }
+    return _ctz_find(tz, epoch, out);
+}
+
+# The local date and time in zone `tz` at the UTC instant `epoch`, as epoch_to_date gives UTC's:
+# {year, month, day, hour, min, sec} in the 48 bytes at `out`. Allocates nothing. Returns out.
+fn tz_date_at(tz, epoch, out): i64 {
+    var o: i64[3];
+    tz_offset_at(tz, epoch, &o);
+    var days = _ctz_fdiv(epoch, 86400);
+    var sec = epoch - days * 86400 + o[0];           # the day apart, so no i64 epoch overflows
+    var carry = _ctz_fdiv(sec, 86400);
+    sec = sec - carry * 86400;
+    _chrono_civil_from_days(days + carry, out);
+    store64(out + 24, sec / 3600);
+    store64(out + 32, sec % 3600 / 60);
+    store64(out + 40, sec % 60);
+    return out;
+}
+
+# Day `days` and `sec` seconds (any sign) as an epoch at `out`: 1, or 0 when it is past i64's.
+fn _ctz_join(days, sec, out): i64 {
+    var carry = _ctz_fdiv(sec, 86400);
+    var d = days + carry;
+    var s = sec - carry * 86400;
+    if (d > 106751991167300 || d < 0 - 106751991167301) { return 0; }
+    if (d == 106751991167300 && s > 55807) { return 0; }
+    if (d == 0 - 106751991167301 && s < 30592) { return 0; }
+    store64(out, d * 86400 + s);
+    return 1;
+}
+
+# The epoch of a local date and time in zone `tz`, stored at `out`: 0, or with out unchanged
+# TZ_ERR_INVALID (a field out of range, a second of 60 and a day the month does not have among them,
+# or an epoch past i64) or TZ_ERR_GAP (the clock skipped that time going forward). A time that
+# happens twice is the first of the two, the earlier offset's. Any year, before 1970 too.
+fn tz_epoch_from_local(tz, year, month, day, hour, min, sec, out): i64 {
+    if (year > 300000000000 || year < 0 - 300000000000) { return TZ_ERR_INVALID; }
+    if (month < 1 || month > 12 || day < 1) { return TZ_ERR_INVALID; }
+    if (day > _chrono_mlen(year, month)) { return TZ_ERR_INVALID; }
+    if (hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 59) { return TZ_ERR_INVALID; }
+    var days = _chrono_days_from_civil(year, month, day);
+    var tod = hour * 3600 + min * 60 + sec;
+    var t = 0;
+    if (tz == 0) {
+        if (_ctz_join(days, tod, &t) == 0) { return TZ_ERR_INVALID; }
+        store64(out, t);
+        return 0;
+    }
+    # The instant is the local time less some offset the zone uses, and it is one only when that
+    # offset is the one in force there: each is tried, and the earliest instant kept.
+    var o: i64[3];
+    var types = load64(tz + 8);
+    var n = types + load64(tz + 16) * 2;
+    var found = TZ_ERR_GAP;
+    var past = 0;                                    # 1: the local time is past an end of i64
+    var best = 0;
+    var i = 0;
+    while (i < n) {
+        var p = load64(tz + 48) + i * 8;
+        if (i >= types) { p = load64(tz + 64) + (i - types) / 2 * _CTZ_RULE + (i - types) % 2 * 16; }
+        if (_ctz_join(days, tod - load64(p), &t) == 1) {
+            tz_offset_at(tz, t, &o);
+            if (o[0] == load64(p)) {
+                if (found != 0 || t < best) { best = t; }
+                found = 0;
+            }
+        } else {
+            # Past i64 by this offset: there is no epoch when it is the one in force at that end.
+            # By another (a rule's unused one, or the one before a gap) it says nothing.
+            t = 0x7FFFFFFFFFFFFFFF;
+            if (days < 0) { t = 0 - t - 1; }
+            tz_offset_at(tz, t, &o);
+            if (o[0] == load64(p)) { past = 1; }
+        }
+        i = i + 1;
+    }
+    if (found == 0) { store64(out, best); }
+    elif (past == 1) { return TZ_ERR_INVALID; }
+    return found;
+}
